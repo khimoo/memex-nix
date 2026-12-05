@@ -127,8 +127,6 @@ pkgs.writeShellApplication {
     残りは手作業です:
       * Obsidian を起動して、vault として上のフォルダを開く
         初回だけ「このプラグインの製作者を信用しますか」を聞かれます(信用すると有効になります)。
-      * Claude を使うプラグインを動かすなら、一度ログインする
-            claude
       * vault を別のマシンにも持っていくなら、自分で git remote を足して push する
             git remote add origin <URL>
             git push -u origin main

@@ -1,15 +1,3 @@
-# vault に骨格(分類フォルダ・運用ドキュメント・Obsidian 設定)を非破壊で配置(seed)する。
-# module の activation が呼ぶ。vault パスは第1引数か MEMEX_ROOT で受け取る(依存性逆転)。
-#
-# 非破壊(seed-once)の契約は、運ぶ物の性質ごとに粒度が違う:
-#   - .obsidian … ディレクトリ単位。既にあれば丸ごと触らない。Obsidian 自身が常時書き換える
-#     自己整合的な状態なので、ファイル単位で差し込むと利用者が無効化したプラグインを
-#     community-plugins.json 経由で復活させる事故が起きる。--obsidian が無ければ配置しない。
-#   - それ以外 … ファイル単位。「CLAUDE.md だけ既にある」「System/Templates/ は空」が普通に起きるため、
-#     無いものだけを置く。
-#
-# vault ディレクトリ自体が無ければ warning を出して skip する(まだノート repo を clone して
-# いない fresh マシンでも switch を失敗させない。clone 後に再 switch すれば seed される)。
 { pkgs, skeleton }:
 
 pkgs.writeShellApplication {
@@ -17,9 +5,17 @@ pkgs.writeShellApplication {
   runtimeInputs = [ pkgs.coreutils pkgs.findutils ];
   text = ''
     with_obsidian=0
+    link_source=
+    links_only=0
     positional=()
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --link-source)
+          link_source="$2"
+          [[ "$link_source" = /* ]] || exit 1
+          shift
+          ;;
+        --links-only) links_only=1 ;;
         --obsidian) with_obsidian=1 ;;
         -*) echo "seed-vault: 不明なオプション: $1" >&2; exit 1 ;;
         *) positional+=("$1") ;;
@@ -45,7 +41,7 @@ pkgs.writeShellApplication {
 
     # ---- .obsidian: ディレクトリ単位 ----
     if [ "$with_obsidian" -eq 1 ]; then
-      if [ -e "$vault/.obsidian" ]; then
+      if [ -e "$vault/.obsidian" ] || [ -L "$vault/.obsidian" ]; then
         echo "seed-vault: $vault/.obsidian は既に存在します(skip)。既存設定は上書きしません。" >&2
       else
         cp -r "$src/.obsidian" "$vault/.obsidian"
@@ -61,9 +57,20 @@ pkgs.writeShellApplication {
       case "$rel" in .obsidian/*) continue ;; esac
       dest="$vault/$rel"
       if [ -e "$dest" ] || [ -L "$dest" ]; then continue; fi
-      mkdir -p "$(dirname "$dest")"
-      cp -P "$src/$rel" "$dest"
-      if [ ! -L "$dest" ]; then chmod u+w "$dest"; fi
+      case "$rel" in
+        .gitattributes|.gitkeep|*/.gitkeep) source= ;;
+        *) source="$link_source" ;;
+      esac
+      if [ -n "$source" ]; then
+        mkdir -p "$(dirname "$dest")"
+        ln -sT -- "$source/$rel" "$dest"
+      elif [ "$links_only" -eq 0 ]; then
+        mkdir -p "$(dirname "$dest")"
+        cp -P "$src/$rel" "$dest"
+        if [ ! -L "$dest" ]; then chmod u+w "$dest"; fi
+      else
+        continue
+      fi
       placed=$((placed + 1))
     done < <(cd "$src" && find . \( -type f -o -type l \) -printf '%P\0')
 

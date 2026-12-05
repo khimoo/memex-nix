@@ -1,19 +1,14 @@
 """Run with python3 tests/test_layout.py; set VAULT_TOOLS for integration tests."""
 from pathlib import Path
-import hashlib
 import json
 import os
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 ROOT = Path(os.environ.get('LAYOUT_ROOT', Path(__file__).resolve().parents[1]))
 SK = ROOT / 'skeleton'
 TOOLS = os.environ.get('VAULT_TOOLS')
-SOURCE = os.environ.get('SOURCE_VAULT')
 OLD = ['Registry', 'Goals', 'Tasks', 'FleetingNote', 'Clippings', 'Drafts', 'BufferNotes', 'Reading/math', 'Reading/DB', 'Reading/art', 'Inbox/FleetingNote', 'Inbox/Clippings',
        'Resources/AI', 'Resources/サブスク', 'Resources/メール', 'Resources/住居', 'Resources/学校', 'Resources/絵',
        'Wiki', 'Zettel', 'Reading', 'Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'attachments', 'references']
@@ -22,20 +17,6 @@ NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/Reading', '
 
 def run(*args, check=True):
     return subprocess.run(args, text=True, capture_output=True, check=check)
-
-
-def snapshot(root):
-    return {p.relative_to(root).as_posix(): ('link', os.readlink(p)) if p.is_symlink()
-            else ('file', hashlib.sha256(p.read_bytes()).hexdigest())
-            for p in root.rglob('*') if p.is_file() or p.is_symlink()}
-
-
-def copy_skeleton(target):
-    shutil.copytree(SK, target, symlinks=True)
-    # Nix store sources are read-only; fixtures must allow simulated user changes.
-    for path in [target, *target.rglob('*')]:
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode | 0o200)
 
 
 class Layout(unittest.TestCase):
@@ -69,39 +50,6 @@ class Layout(unittest.TestCase):
 
     def test_shared_guide_starts_from_current_layout(self):
         self.assert_current_guide((SK/'README.md').read_text())
-
-    def test_export_drops_legacy_layout_assumptions(self):
-        with tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-            source = Path(temp)/'source'; copy_skeleton(source)
-            # An older source Vault can still contain migration-specific explanations.
-            guide = (source/'README.md').read_text()
-            guide += ('\n既存の素材は従来の階層構造を維持して収容する。\n'
-                      '元の同期コピーは当面の間保持する\n'
-                      'また、旧環境から移行した既存タスクの作成日や開始日などのメタデータはそのまま維持する。\n'
-                      '移行前のチェック記号・本文・日付は履歴行として残してあり、未実施の項目を通常のタスクの未完了として扱わないようにする。\n'
-                      '退避データの保持期限は未定であるため、既存の `attachments/` 側にあるコピーや今回退避されたデータは削除しないこと。\n')
-            (source/'README.md').write_text(guide)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-            self.assert_current_guide((source/'README.md').read_text())
-
-    def test_export_uses_shared_storage_guide_without_instance_state(self):
-        with tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-            source = Path(temp)/'source'; copy_skeleton(source)
-            path = source/'README.md'
-            guide = re.sub(
-                r'(^## 保存とAI指示\n).*?(?=^## |\Z)',
-                r'\1\nINSTANCE_STORAGE_PATH\n\nINSTANCE_SYNC_STATE\n\n',
-                path.read_text(), flags=re.M | re.S,
-            )
-            path.write_text(guide)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-            shared = path.read_text()
-            self.assertNotIn('INSTANCE_STORAGE_PATH', shared)
-            self.assertNotIn('INSTANCE_SYNC_STATE', shared)
-            self.assertIn('保存先は `.gitattributes` の `annex.largefiles` で決まり', shared)
-            self.assertIn('## Feature / 今後検討したいこと', shared)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-            self.assertEqual(path.read_text(), shared)
 
     def test_settings_match_dashboard_and_templates(self):
         tasks = json.loads((SK/'.obsidian/plugins/obsidian-tasks-plugin/data.json').read_text())
@@ -159,84 +107,6 @@ class Layout(unittest.TestCase):
         self.assertIn('templater-obsidian', json.loads((SK/'.obsidian/community-plugins.json').read_text()))
         self.assertEqual(json.loads((SK/'.obsidian/plugins/journals/data.json').read_text())['journals']['weekly']['dateFormat'], 'GGGG-[W]WW')
 
-    def test_export_does_not_restore_admin_yaml(self):
-        with tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-            target = Path(temp)/'source'
-            copy_skeleton(target)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(target))
-            text = (target/'LifeState/Admin/README.md').read_text()
-            self.assertNotIn('confirmed:', text)
-            self.assertNotIn('renew:', text)
-            self.assertIn('本文', text)
-            self.assertIn('履歴', text)
-            self.assertIn('この資料にタスクとして記載する', text)
-
-    def test_sanitize_removes_current_vault_personal_note_references(self):
-        with tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-            source = Path(temp)/'source'; copy_skeleton(source)
-            additions = {
-                'README.md': (
-                    'なお、[[Zettelkasten入門]] はユーザー独自の方法論に関する考察であり、運用規約の正本ではない点に留意する。\n'
-                    '記法の対応表は [[System/参照/Typst記法]]、独自の記号や用語の定義は [[数学記法一覧]] を参照すること。\n'),
-                'AGENTS.md': '- `Knowledge/Writing/hello worldが実行されるまで/` の記事を gemini-proofread で校正し終えた → `proofreading-drafts`\n',
-                '.agents/skills/transpose-12keys/SKILL.md': '`Knowledge/Zettel/Zettelkasten入門.md#Zettelkastenの実際。[^2]` の収集についての考察 と、`LifeState/Action/ピアノ・ジャズ.md` の「集めること≠理解」を踏まえ、作れるものを全部残さない。\n',
-            }
-            for skill in ['jazz-mentor', 'score-image-to-musicxml', 'transpose-12keys']:
-                name = f'.agents/skills/{skill}/SKILL.md'
-                additions[name] = additions.get(name, '') + '開始時にVaultルートの `LifeState/Action/ピアノ・ジャズ.md` を読み、目標を確認する。\n'
-            for name, text in additions.items():
-                with (source/name).open('a') as handle:
-                    handle.write('\n' + text)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-            guide = (source/'README.md').read_text()
-            self.assertNotIn('[[Zettelkasten入門]]', guide)
-            self.assertNotIn('[[数学記法一覧]]', guide)
-            self.assertIn('記法の対応表は [[System/参照/Typst記法]]を参照すること。', guide)
-            self.assertNotIn('hello worldが実行されるまで', (source/'AGENTS.md').read_text())
-            transpose = (source/'.agents/skills/transpose-12keys/SKILL.md').read_text()
-            self.assertNotIn('Zettelkasten入門', transpose)
-            self.assertIn('採用する生成物は利用者が決め、作れるものを全部残さない。', transpose)
-            for skill in ['jazz-mentor', 'score-image-to-musicxml', 'transpose-12keys']:
-                text = (source/f'.agents/skills/{skill}/SKILL.md').read_text()
-                self.assertNotIn('開始時にVaultルートの', text)
-                self.assertIn('開始時に利用者のピアノ・ジャズのゴールノート（例: `LifeState/Action/ピアノ・ジャズ.md`）を確認し、', text)
-            before = snapshot(source)
-            run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-            self.assertEqual(snapshot(source), before)
-
-    def test_sanitize_rejects_personal_references_outside_known_replacements(self):
-        cases = {
-            'README.md': ['[[Zettelkasten入門]]', '[[数学記法一覧]]'],
-            'AGENTS.md': ['hello worldが実行されるまで'],
-            '.agents/skills/transpose-12keys/SKILL.md': ['Zettelkasten入門'],
-        }
-        for skill in ['jazz-mentor', 'score-image-to-musicxml', 'transpose-12keys']:
-            cases.setdefault(f'.agents/skills/{skill}/SKILL.md', []).append('開始時にVaultルートの')
-        for name, phrases in cases.items():
-            for phrase in phrases:
-                with self.subTest(name=name, phrase=phrase), tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-                    source = Path(temp)/'source'; copy_skeleton(source)
-                    with (source/name).open('a') as handle:
-                        handle.write(f'\n別の文に残った {phrase} への言及。\n')
-                    result = run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source), check=False)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(name, result.stderr)
-                    self.assertIn(phrase, result.stderr)
-
-    def test_migration_section_with_subheadings_or_at_end_is_removed(self):
-        original = (SK/'AGENTS.md').read_text()
-        cases = {
-            'subheading': original.replace('## 常に守ること',
-                '## 移行中\n### 個人の移行記録\nPRIVATE_MIGRATION_HISTORY\n\n## 常に守ること'),
-            'end_of_file': original + '\n## 移行中\nPRIVATE_MIGRATION_HISTORY\n',
-        }
-        for name, content in cases.items():
-            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix='vault-sanitize-') as temp:
-                source = Path(temp)/'source'; copy_skeleton(source)
-                (source/'AGENTS.md').write_text(content)
-                run(sys.executable, str(ROOT/'nix/sanitize-skeleton.py'), str(source))
-                self.assertEqual((source/'AGENTS.md').read_text(), original)
-
     @unittest.skipUnless(TOOLS, 'set VAULT_TOOLS to run built tools')
     def test_fresh_seed_preserves_links_and_existing_files(self):
         with tempfile.TemporaryDirectory(prefix='vault-layout-') as temp:
@@ -262,79 +132,18 @@ class Layout(unittest.TestCase):
             self.assertEqual((vault/'.obsidian/app.json').read_text(), '{"user": true}\n')
 
     @unittest.skipUnless(TOOLS, 'set VAULT_TOOLS to run built tools')
-    def test_missing_required_source_does_not_change_destination(self):
-        with tempfile.TemporaryDirectory(prefix='vault-mirror-') as temp:
-            source, dest = Path(temp)/'source', Path(temp)/'dest'
-            copy_skeleton(source)
-            dest.mkdir(); shutil.copytree(SK, dest/'skeleton', symlinks=True)
-            for path in [source, dest]:
-                run('git', 'init', '-q', str(path))
-            run('git', '-C', str(source), 'add', '.')
-            (source/'Home.md').unlink()
-            before = snapshot(dest/'skeleton')
-            result = run(f'{TOOLS}/mirror-vault', '--dry-run', str(source), str(dest), check=False)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('Home.md', result.stderr)
-            self.assertEqual(snapshot(dest/'skeleton'), before)
-
-    @unittest.skipUnless(TOOLS, 'set VAULT_TOOLS to run built tools')
-    def test_sanitize_failure_does_not_change_destination(self):
-        with tempfile.TemporaryDirectory(prefix='vault-mirror-') as temp:
-            source, dest = Path(temp)/'source', Path(temp)/'dest'
-            copy_skeleton(source)
-            dest.mkdir(); shutil.copytree(SK, dest/'skeleton', symlinks=True)
-            for path in [source, dest]:
-                run('git', 'init', '-q', str(path))
-            run('git', '-C', str(source), 'add', '.')
-            with (source/'README.md').open('a') as handle:
-                handle.write('\n別の文に [[Zettelkasten入門]] への言及。\n')
-            before = snapshot(dest/'skeleton')
-            result = run(f'{TOOLS}/mirror-vault', str(source), str(dest), check=False)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('README.md', result.stderr)
-            self.assertIn('[[Zettelkasten入門]]', result.stderr)
-            self.assertEqual(snapshot(dest/'skeleton'), before)
-            self.assertEqual(run('git', '-C', str(dest), 'status', '--porcelain').stdout, '?? skeleton/\n')
-
-    @unittest.skipUnless(TOOLS, 'set VAULT_TOOLS to run built tools')
-    def test_private_notes_and_history_are_not_mirrored(self):
-        with tempfile.TemporaryDirectory(prefix='vault-mirror-') as temp:
-            source, dest = Path(temp)/'source', Path(temp)/'dest'
-            copy_skeleton(source)
-            dest.mkdir(); shutil.copytree(SK, dest/'skeleton', symlinks=True)
-            for name in ['Knowledge/Wiki/PRIVATE.md', 'LifeState/Action/PRIVATE.md', 'Assets/Originals/PRIVATE.pdf',
-                         '.claude/settings.json', '.codex/config.toml']:
-                path = source/name; path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text('PRIVATE_CONTENT_DO_NOT_DISTRIBUTE')
-            with (source/'Home.md').open('a') as handle:
-                handle.write('\n## 旧記録/移行確認\n[[Knowledge/Wiki/PRIVATE]]\n')
-            (source/'System/失敗記録.md').write_text('PRIVATE_FAILURE_HISTORY')
-            path = source/'AGENTS.md'
-            path.write_text(path.read_text().replace('## 常に守ること',
-                '## 移行中\nPRIVATE_MIGRATION_HISTORY\n\n## 常に守ること'))
-            path = source/'.obsidian/plugins/obsidian-git/data.json'
-            data = json.loads(path.read_text()); data['autoPullOnBoot'] = True
-            path.write_text(json.dumps(data))
-            for name in ['bookmarks.json', 'workspaces.json']:
-                (source/'.obsidian'/name).write_text('PRIVATE_WORKSPACE_STATE')
-            for path in [source, dest]:
-                run('git', 'init', '-q', str(path))
-            run('git', '-C', str(source), 'add', '.')
-            before = snapshot(dest/'skeleton')
-            result = run(f'{TOOLS}/mirror-vault', '--dry-run', str(source), str(dest))
-            self.assertIn('(差分なし)', result.stderr, result.stdout + result.stderr)
-            self.assertEqual(snapshot(dest/'skeleton'), before)
-
-    @unittest.skipUnless(TOOLS and SOURCE, 'set VAULT_TOOLS and SOURCE_VAULT')
-    def test_mirror_matches_snapshot_without_private_content(self):
-        with tempfile.TemporaryDirectory(prefix='vault-mirror-') as temp:
-            dest = Path(temp)/'dest'; dest.mkdir()
-            shutil.copytree(SK, dest/'skeleton', symlinks=True)
-            run('git', 'init', '-q', str(dest))
-            before = snapshot(dest/'skeleton')
-            result = run(f'{TOOLS}/mirror-vault', '--dry-run', SOURCE, str(dest))
-            self.assertIn('(差分なし)', result.stderr, result.stdout + result.stderr)
-            self.assertEqual(snapshot(dest/'skeleton'), before)
+    def test_live_skeleton_keeps_existing_vault_content(self):
+        with tempfile.TemporaryDirectory(prefix='vault-links-') as temp:
+            vault = Path(temp) / 'vault'
+            vault.mkdir()
+            (vault / 'Home.md').write_text('existing note')
+            command = (f'{TOOLS}/seed-vault', '--links-only', '--link-source', str(SK), str(vault))
+            run(*command)
+            run(*command)
+            self.assertEqual((vault / 'Home.md').read_text(), 'existing note')
+            self.assertEqual(os.readlink(vault / 'AGENTS.md'), str(SK / 'AGENTS.md'))
+            self.assertFalse((vault / '.obsidian').exists())
+            self.assertFalse((vault / '.gitattributes').exists())
 
 
 if __name__ == '__main__':

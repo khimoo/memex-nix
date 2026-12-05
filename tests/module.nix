@@ -34,7 +34,6 @@ let
   disabled = evaluate { sync.enable = false; sync.autoSync = true; } linux;
   valid = cfg: lib.all (entry: entry.assertion) cfg.assertions;
   names = builtins.attrNames;
-  legacyRejected = name: !(valid (evaluate { ${name}.enable = false; } linux));
 in
 assert valid manual;
 assert manual.services.memex.sync.autoSync == false;
@@ -51,7 +50,6 @@ assert automatic.systemd.user.paths.memex-sync.Path.PathModified == [ "/home/tes
 assert automatic.systemd.user.timers.memex-sync.Timer.OnUnitActiveSec == "900s";
 assert names mac.launchd.agents == [ "memex-sync" ];
 assert mac.launchd.agents.memex-sync.config.WatchPaths == [ "/home/test/vault/.git/logs/HEAD" ];
-assert lib.all legacyRejected [ "attachments" "papis" "originals" ];
 assert !(valid (evaluate { sync.folder = "../outside"; } linux));
 assert !(valid (evaluate { sync.folder = "/absolute"; } linux));
 true

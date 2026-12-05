@@ -36,41 +36,24 @@ let
     skeleton = import ./skeleton.nix { inherit pkgs; };
   };
 
-  # 配布する plugin が実行時に要求する外部コマンド(git / claude)ごと Obsidian を包む。
-  obsidianPackage = import ./obsidian.nix { inherit pkgs; };
-
-  # vault の骨格を config repo へミラーする(seed の逆向き)。
-  # vault と dest を env 既定として焼き込む(--set-default なので引数/env が優先)。
-  mirrorVault = import ./mirror-vault.nix {
-    inherit pkgs;
-    skeletonPaths = import ./skeleton-paths.nix;
-  };
-  mirrorVaultWrapped = pkgs.symlinkJoin {
-    name = "mirror-vault-wrapped";
-    paths = [ mirrorVault ];
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-    postBuild = ''
-      wrapProgram $out/bin/mirror-vault \
-        --set-default MEMEX_ROOT ${lib.escapeShellArg cfg.vaultDir} \
-        --set-default MEMEX_CONFIG_REPO ${lib.escapeShellArg (toString cfg.mirrorRepo)}
-    '';
+  obsidianPackage = import ./obsidian.nix {
+    pkgs = import pkgs.path {
+      inherit (pkgs.stdenv.hostPlatform) system;
+      config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "obsidian" "obsidian-memex" ];
+    };
   };
 in
 {
-  imports = map (name: lib.mkRemovedOptionModule [ "services" "memex" name ]
-    "services.memex.sync へ移行してください。資料の中身は git-annex で Drive に置きます。papis は提供しません。")
-    [ "attachments" "papis" "originals" ];
-
   options.services.memex = {
     enable = lib.mkEnableOption "memex(Obsidian vault)の完結型ワークフロー";
 
     vaultDir = lib.mkOption {
       type = lib.types.str;
+      default = "${config.home.homeDirectory}/memex";
       example = "/home/alice/memex";
       description = ''
         vault(Obsidian のノートを置くフォルダ)の絶対パス。
         Drive に置くファイルは vault の .gitattributes(annex.largefiles)で決まる。
-        これがマシン固有の唯一の必須設定。
       '';
     };
 
@@ -150,23 +133,18 @@ in
         default = cfg.obsidian.enable;
         defaultText = "obsidian.enable";
         description = ''
-          Obsidian 本体(git と claude を PATH に載せたラッパー)を home.packages に入れる。
+          Obsidian 本体(git と git-annex を PATH に載せたラッパー)を home.packages に入れる。
           既に別の経路で Obsidian を入れている環境では false にして衝突を避ける。
         '';
       };
 
     };
 
-    mirrorRepo = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+    skeletonLinkSource = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "/.*");
       default = null;
-      example = "/home/alice/memex-nix";
-      description = ''
-        vault の骨格をミラーする config repo の checkout 絶対パス。
-        null(既定)なら PATH に何も載せない。非 null のとき mirror-vault を PATH に載せる。
-        自分の vault を骨格として配る側だけが使うもので、配られた骨格を使うだけなら
-        null のままでよい。
-      '';
+      example = "/home/alice/memex-nix/skeleton";
+      description = "静的な骨格ファイルのリンク元ディレクトリ。既存の Vault にも適用でき、既存ファイルは保持します。";
     };
   };
 
@@ -212,12 +190,14 @@ in
       inherit (cfg.sync) intervalSeconds;
     }))
 
-    # 骨格は initializeVault が有効な環境だけに配る。
-    # clone で用意する既存 vault では、削除済みのファイルを switch のたびに復元しない。
-    # .obsidian だけは obsidian.enable のときに --obsidian で足す。
-    (lib.mkIf (cfg.enable && cfg.initializeVault) {
-      home.activation.seedVault = lib.hm.dag.entryAfter [ "linkGeneration" "memexVault" ] ''
-        $DRY_RUN_CMD ${lib.getExe seedVault} ${lib.optionalString cfg.obsidian.enable "--obsidian "}${lib.escapeShellArg cfg.vaultDir}
+    (lib.mkIf (cfg.enable && (cfg.initializeVault || cfg.skeletonLinkSource != null)) {
+      home.activation.${if cfg.initializeVault then "seedVault" else "linkMemexSkeleton"} = lib.hm.dag.entryAfter ([ "linkGeneration" ] ++ lib.optional cfg.initializeVault "memexVault") ''
+        $DRY_RUN_CMD ${lib.getExe seedVault} ${lib.escapeShellArgs (
+          lib.optional (cfg.obsidian.enable && cfg.initializeVault) "--obsidian"
+          ++ lib.optionals (cfg.skeletonLinkSource != null) [ "--link-source" cfg.skeletonLinkSource ]
+          ++ lib.optional (!cfg.initializeVault) "--links-only"
+          ++ [ cfg.vaultDir ]
+        )}
       '';
     })
 
@@ -225,9 +205,5 @@ in
       home.packages = [ obsidianPackage ];
     })
 
-    # 骨格を共有 repo へ手動ミラーするための CLI。常駐はしない(たまに手で実行する)。
-    (lib.mkIf (cfg.enable && cfg.mirrorRepo != null) {
-      home.packages = [ mirrorVaultWrapped ];
-    })
   ];
 }

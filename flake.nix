@@ -17,15 +17,11 @@
         pkgs = nixpkgs.legacyPackages.${system};
         skeleton = skeletonFor system;
       };
-      mirrorVaultFor = system: import ./nix/mirror-vault.nix {
-        pkgs = nixpkgs.legacyPackages.${system};
-        skeletonPaths = import ./nix/skeleton-paths.nix;
-      };
       initVaultFor = system: import ./nix/init-vault.nix {
         pkgs = nixpkgs.legacyPackages.${system};
       };
 
-      # obsidian と claude-code はどちらも unfree。利用者に NIXPKGS_ALLOW_UNFREE を
+      # obsidian は unfree。利用者に NIXPKGS_ALLOW_UNFREE を
       # 要求しないよう、この flake の側で許可した pkgs を用意する。
       obsidianFor = system: import ./nix/obsidian.nix {
         pkgs = import nixpkgs {
@@ -41,7 +37,6 @@
       packages = forAllSystems (system: {
         seed-vault = seedVaultFor system;
         init-vault = initVaultFor system;
-        mirror-vault = mirrorVaultFor system;
         vault-skeleton = skeletonFor system;
         obsidian = obsidianFor system;
       });
@@ -51,7 +46,7 @@
           pkgs = nixpkgs.legacyPackages.${system};
           tools = pkgs.symlinkJoin {
             name = "vault-layout-test-tools";
-            paths = [ (seedVaultFor system) (mirrorVaultFor system) (initVaultFor system) ];
+            paths = [ (seedVaultFor system) (initVaultFor system) ];
           };
         in {
           sync = pkgs.runCommand "memex-sync-tests" {
