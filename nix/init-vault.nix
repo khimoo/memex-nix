@@ -62,9 +62,6 @@ pkgs.writeShellApplication {
     /.obsidian/workspace.json
     /.obsidian/workspace-mobile.json
     /_scratch/
-    /.obsidian/plugins/hermes-agent/data.json
-    /.obsidian/plugins/hermes-agent/history.json
-    /.obsidian/plugins/hermes-agent/graph-cache.json
     EOF
       echo "init-vault: .gitignore を作成しました: $vault/.gitignore" >&2
     fi
