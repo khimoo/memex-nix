@@ -1,6 +1,6 @@
 # watcher を常駐させず、OS のイベント(PathModified / WatchPaths)で oneshot を起動する。
 # 監視が取りこぼした変更は定期実行で拾う。
-{ lib, pkgs, homeDirectory, syncScript, after, wants }:
+{ lib, pkgs, homeDirectory, cli, after, wants }:
 
 { name        # unit 名(ログとファイル名になる)
 , description # 人間向けの説明
@@ -21,7 +21,7 @@ lib.mkMerge [
       };
       Service = {
         Type = "oneshot";
-        ExecStart = "${lib.getExe syncScript}";
+        ExecStart = "${lib.getExe cli} sync";
       };
     };
 
@@ -49,7 +49,7 @@ lib.mkMerge [
     launchd.agents.${name} = {
       enable = true;
       config = {
-        ProgramArguments = [ (lib.getExe syncScript) ];
+        ProgramArguments = [ (lib.getExe cli) "sync" ];
         RunAtLoad = true;
         WatchPaths = watchPaths;
         StartInterval = intervalSeconds;

@@ -91,7 +91,7 @@ class SyncTests(unittest.TestCase):
         plain = self.clone("plain")
         result = self.sync(plain)
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("memex-setup", result.stdout)
+        self.assertIn("memex setup", result.stdout)
 
     def test_pdf_added_with_plain_git_add_reaches_drive_and_the_other_pc(self):
         self.write(self.a, "Knowledge/Reading/book/book.pdf", PDF)

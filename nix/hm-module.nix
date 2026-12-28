@@ -7,22 +7,16 @@ let
     && !(lib.hasInfix ":" path) && !(lib.hasInfix "\\" path)
     && !(builtins.elem ".." (lib.splitString "/" path));
 
-  syncScript = import ./sync-script.nix {
+  cli = import ./cli.nix {
     inherit pkgs;
-    inherit (cfg) rcloneRemote vaultDir;
-    inherit (cfg.sync) annexRemote;
-  };
-
-  # 宣言的に片付かない残り(rclone の OAuth・git-annex の初期化と保存先の登録)を進める対話 CLI。
-  # vault の用意は initializeVault が activation で片付けるので、ここには含めない。
-  setupScript = import ./setup.nix {
-    inherit pkgs;
-    inherit (cfg) vaultDir rcloneRemote;
+    inherit (cfg) vaultDir rcloneRemote skeletonLinkSource;
     inherit (cfg.sync) annexRemote folder;
+    syncEnabled = cfg.sync.enable;
+    obsidian = cfg.obsidian.enable;
   };
 
   mkSyncJob = import ./sync-job.nix {
-    inherit lib pkgs syncScript;
+    inherit lib pkgs cli;
     inherit (config.home) homeDirectory;
     inherit (cfg) after wants;
   };
@@ -98,7 +92,7 @@ in
       autoSync = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "memex-setup で初期化した後に、commit・pull のたびと定期実行で同期する。";
+        description = "memex setup で初期化した後に、commit・pull のたびと定期実行で同期する。";
       };
       annexRemote = lib.mkOption {
         type = lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9_-]*";
@@ -150,6 +144,7 @@ in
 
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
+      home.packages = [ cli ];
       assertions = [
         {
           assertion = lib.hasPrefix "/" cfg.vaultDir;
@@ -160,10 +155,6 @@ in
           message = "sync.folder は remote 内の相対パスにしてください。";
         }
       ];
-    })
-
-    (lib.mkIf (cfg.enable && cfg.sync.enable) {
-      home.packages = [ setupScript ];
     })
 
     # vault の用意は他のどの副作用よりも先。linkGeneration の後に置くのは、副作用を持つ
@@ -177,7 +168,7 @@ in
     # vault の Git 操作(Obsidian 外の git、エージェント)は git-annex の filter を呼ぶので PATH に要る。
     # 中身の取得(git annex get)は rclone を呼ぶ。
     (lib.mkIf (cfg.enable && cfg.sync.enable) {
-      home.packages = [ syncScript pkgs.git-annex pkgs.rclone ];
+      home.packages = [ pkgs.git-annex pkgs.rclone ];
     })
 
     (lib.mkIf (cfg.enable && cfg.sync.enable && cfg.sync.autoSync) (mkSyncJob {

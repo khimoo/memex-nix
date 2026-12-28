@@ -12,14 +12,14 @@ pkgs.writeShellApplication {
     case "''${1:-}" in
       "") ;;
       -h | --help)
-        echo '使い方: memex-sync'
+        echo '使い方: memex sync'
         echo '  保存先の規則(.gitattributes の annex.largefiles)に合わない既存ファイルを移し、'
         echo '  git-annex の中身を Google Drive と各 PC の間で同期する。'
         exit 0 ;;
       *) echo "引数は受け付けません: $1" >&2; exit 1 ;;
     esac
 
-    vault=${lib.escapeShellArg vaultDir}
+    vault=${if vaultDir == null then ''"$HOME/memex"'' else lib.escapeShellArg vaultDir}
     annex_remote=${lib.escapeShellArg annexRemote}
 
     if [ ! -d "$vault/.git" ]; then
@@ -29,11 +29,11 @@ pkgs.writeShellApplication {
     cd "$vault"
 
     if [ -z "$(git config --get annex.uuid || true)" ]; then
-      echo "この PC の vault は git-annex で初期化されていません。memex-setup を実行してください。" >&2
+      echo "この PC の vault は git-annex で初期化されていません。memex setup を実行してください。" >&2
       exit 1
     fi
     if [ -z "$(git config --get "remote.$annex_remote.annex-uuid" || true)" ]; then
-      echo "保存先 '$annex_remote' がこの PC で有効になっていません。memex-setup を実行してください。" >&2
+      echo "保存先 '$annex_remote' がこの PC で有効になっていません。memex setup を実行してください。" >&2
       exit 1
     fi
 

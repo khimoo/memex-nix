@@ -35,6 +35,8 @@
       homeModules.default = self.homeModules.memex;
 
       packages = forAllSystems (system: {
+        default = self.packages.${system}.memex;
+        memex = import ./nix/cli.nix { pkgs = nixpkgs.legacyPackages.${system}; };
         seed-vault = seedVaultFor system;
         init-vault = initVaultFor system;
         vault-skeleton = skeletonFor system;

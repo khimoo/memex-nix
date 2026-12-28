@@ -12,7 +12,7 @@ pkgs.writeShellApplication {
   name = "memex-setup";
   runtimeInputs = [ pkgs.coreutils pkgs.rclone pkgs.gnugrep pkgs.git pkgs.git-annex ];
   text = ''
-    vault=${lib.escapeShellArg vaultDir}
+    vault=${if vaultDir == null then ''"$HOME/memex"'' else lib.escapeShellArg vaultDir}
     annex_remote=${lib.escapeShellArg annexRemote}
 
     say() { echo "$*" >&2; }
@@ -20,7 +20,7 @@ pkgs.writeShellApplication {
 
     # 対話が前提なので、パイプや systemd から呼ばれたら黙って進めず落とす。
     if [ ! -t 0 ]; then
-      die "memex-setup は対話的に実行してください(標準入力が端末ではありません)。"
+      die "memex setup は対話的に実行してください(標準入力が端末ではありません)。"
     fi
 
     confirm() {
@@ -53,11 +53,9 @@ pkgs.writeShellApplication {
 
     EOF
 
-    # vault は switch が用意している前提。無いのは設定側の問題なので、ここでは作らずに案内する。
     if [ ! -d "$vault" ]; then
-      say "vault がまだありません: $vault"
-      say "  → services.memex.initializeVault = true にして switch し直すか、"
-      say "    別の経路(ノート repo の clone 等)で用意してから再実行してください。"
+      say "Vault がありません: $vault"
+      say "memex init または memex clone URL で用意してください。"
       die "中断しました。"
     fi
 
@@ -117,7 +115,7 @@ pkgs.writeShellApplication {
         git annex wanted "$annex_remote" standard >/dev/null
       fi
     fi
-    say "保存先 '$annex_remote' を使えます。memex-sync で同期を始めます。"
+    say "保存先 '$annex_remote' を使えます。memex sync で同期を始めます。"
 
     # ---- 残る手作業 ----
     say ""
@@ -132,7 +130,7 @@ pkgs.writeShellApplication {
             git push -u origin main
 
     sync.autoSync を有効にすると、commit と pull のたびと定期実行で同期します。
-    手で走らせたいときは memex-sync を実行してください。
+    手で走らせたいときは memex sync を実行してください。
     EOF
   '';
 }
