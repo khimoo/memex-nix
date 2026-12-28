@@ -24,7 +24,15 @@ stage() {
   umask 077
   mkdir -p -- "$parent"
   tmp=$(mktemp -d "$parent/.memex.XXXXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
+  trap cleanup EXIT
+}
+
+cleanup() {
+  # git-annex のオブジェクトを含むディレクトリはコピー先でも書き込み不可になる。
+  if [[ -d "$tmp/vault" ]]; then
+    find "$tmp/vault" -type d -exec chmod u+rwx {} +
+  fi
+  rm -rf -- "$tmp"
 }
 
 publish() {
