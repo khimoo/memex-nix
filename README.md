@@ -50,3 +50,7 @@ memex restore ~/memex-copy ~/memex-recovered
 ```
 
 Git 履歴、未コミットの編集、無視ファイル、手元にある添付ファイルを含む平文のコピーです。リンクはリンクのまま保存します。クラウドにしかない中身や外部リンクの参照先は含みません。復元先には元の Git と git-annex の設定も含まれるため、別の PC で同期を始めるときは clone と setup を使ってください。
+
+## 別のツールが管理するフォルダ
+
+`services.memex.excludePaths = [ "Books" ".Books-cache" ];` のように Vault 直下のディレクトリ名を指定すると、`memex backup` がそのディレクトリを省き、Home Manager 適用時と初期化・clone 時に Git のローカル除外規則を追加します。別の方法で clone した場合は `memex apply-excludes` を実行します。追跡済みのファイルがある場合は処理を止めます。設定を外しても誤って Git に追加されないよう、既存の `.git/info/exclude` の規則は削除しません。

@@ -39,13 +39,18 @@ case "${1:---help}" in
     [[ $# == 1 ]] || fail "memex init"
     [[ ! -e "$vault" && ! -L "$vault" ]] || fail "Vault は既に存在します"
     "$init" "$vault"
+    "$exclude" "$vault"
     "$seed" "${seed_args[@]}" "$vault"
     ;;
   clone)
     [[ $# == 2 ]] || fail "memex clone URL"
     stage "$vault"
     git clone -- "$2" "$tmp/vault"
+    "$exclude" "$tmp/vault"
     publish
+    ;;
+  apply-excludes)
+    "$exclude" "$vault"
     ;;
   setup|sync)
     [[ $# == 1 ]] || fail "memex $1"
@@ -77,9 +82,11 @@ case "${1:---help}" in
     require_vault "$source_dir"
     root=$(realpath -m -- "$vault")
     stage "${!#}" "$source_dir"
-    cp -a -- "$source_dir" "$tmp/vault"
+    if [[ $1 == restore ]]; then excludes=(); fi
+    rsync -aH "${excludes[@]}" -- "$source_dir/" "$tmp/vault/"
+    changes=$(rsync -aHcin --delete "${excludes[@]}" -- "$source_dir/" "$tmp/vault/")
+    [[ -z $changes ]] || fail "コピー中に内容が変わりました。再実行してください"
     chmod 700 "$tmp/vault"
-    diff -qr --no-dereference -- "$source_dir" "$tmp/vault"
     publish
     ;;
   *) usage >&2; exit 2 ;;

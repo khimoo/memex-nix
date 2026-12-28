@@ -9,7 +9,7 @@ let
 
   cli = import ./cli.nix {
     inherit pkgs;
-    inherit (cfg) vaultDir rcloneRemote skeletonLinkSource;
+    inherit (cfg) vaultDir rcloneRemote skeletonLinkSource excludePaths;
     inherit (cfg.sync) annexRemote folder;
     syncEnabled = cfg.sync.enable;
     obsidian = cfg.obsidian.enable;
@@ -49,6 +49,19 @@ in
         vault(Obsidian のノートを置くフォルダ)の絶対パス。
         Drive に置くファイルは vault の .gitattributes(annex.largefiles)で決まる。
       '';
+    };
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = cli;
+      description = "この Vault の設定を反映した memex コマンド。";
+    };
+
+    excludePaths = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[.]?[a-zA-Z0-9_][a-zA-Z0-9._-]*");
+      default = [ ];
+      description = "Git とローカル退避の対象から外す Vault 直下のディレクトリ名。";
     };
 
     initializeVault = lib.mkOption {
@@ -147,6 +160,10 @@ in
       home.packages = [ cli ];
       assertions = [
         {
+          assertion = !(builtins.elem ".git" cfg.excludePaths);
+          message = "services.memex.excludePaths に .git は指定できません。";
+        }
+        {
           assertion = lib.hasPrefix "/" cfg.vaultDir;
           message = "services.memex.vaultDir には絶対パスを指定してください: ${cfg.vaultDir}";
         }
@@ -163,6 +180,15 @@ in
       home.activation.memexVault = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
         $DRY_RUN_CMD ${lib.getExe initVault} ${lib.escapeShellArg cfg.vaultDir}
       '';
+    })
+
+    (lib.mkIf (cfg.enable && cfg.excludePaths != [ ]) {
+      home.activation.memexExclude = lib.hm.dag.entryAfter
+        ([ "linkGeneration" ] ++ lib.optional cfg.initializeVault "memexVault") ''
+          if [ -d ${lib.escapeShellArg cfg.vaultDir}/.git ]; then
+            $DRY_RUN_CMD ${lib.getExe cli} apply-excludes
+          fi
+        '';
     })
 
     # vault の Git 操作(Obsidian 外の git、エージェント)は git-annex の filter を呼ぶので PATH に要る。

@@ -3,6 +3,7 @@
 , rcloneRemote ? "gdrive"
 , annexRemote ? "gdrive"
 , folder ? "memex-annex"
+, excludePaths ? [ ]
 , syncEnabled ? true
 , obsidian ? true
 , skeletonLinkSource ? null
@@ -19,7 +20,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "memex";
-  runtimeInputs = [ pkgs.coreutils pkgs.git pkgs.git-annex pkgs.openssh pkgs.diffutils ];
+  runtimeInputs = [ pkgs.coreutils pkgs.git pkgs.git-annex pkgs.openssh pkgs.rsync ];
   text = ''
     vault=${if vaultDir == null then ''"$HOME/memex"'' else lib.escapeShellArg vaultDir}
     remote=${lib.escapeShellArg annexRemote}
@@ -27,10 +28,14 @@ pkgs.writeShellApplication {
       lib.optional obsidian "--obsidian"
       ++ lib.optionals (skeletonLinkSource != null) [ "--link-source" skeletonLinkSource ]
     )})
+    excludes=(${lib.escapeShellArgs (map (name: "--exclude=/${name}/") excludePaths)})
+    exclude=${if excludePaths == [ ] then ":" else lib.getExe (import ./exclude.nix { inherit pkgs excludePaths; })}
     setup=
     sync=
     ${lib.optionalString syncEnabled ''
-      setup=${lib.getExe setup}
+      excludes=(${lib.escapeShellArgs (map (name: "--exclude=/${name}/") excludePaths)})
+    exclude=${if excludePaths == [ ] then ":" else lib.getExe (import ./exclude.nix { inherit pkgs excludePaths; })}
+    setup=${lib.getExe setup}
       sync=${lib.getExe sync}
     ''}
     init=${lib.getExe init}
