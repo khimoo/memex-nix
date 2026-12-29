@@ -94,19 +94,19 @@ class SyncTests(unittest.TestCase):
         self.assertIn("memex setup", result.stdout)
 
     def test_pdf_added_with_plain_git_add_reaches_drive_and_the_other_pc(self):
-        self.write(self.a, "Knowledge/Reading/book/book.pdf", PDF)
+        self.write(self.a, "Knowledge/ノート/book/book.pdf", PDF)
         self.git("add", "-A", cwd=self.a)
         self.git("commit", "-qm", "pdf", cwd=self.a)
         self.git("push", "-q", "origin", "HEAD:main", cwd=self.a)
-        self.assertTrue(self.annexed(self.a, "Knowledge/Reading/book/book.pdf"))
+        self.assertTrue(self.annexed(self.a, "Knowledge/ノート/book/book.pdf"))
         self.ok(self.sync(self.a))
-        self.assertTrue(self.on_drive(self.a, "Knowledge/Reading/book/book.pdf"))
+        self.assertTrue(self.on_drive(self.a, "Knowledge/ノート/book/book.pdf"))
 
         b = self.clone("b")
         self.annex_init(b)
         self.git("annex", "enableremote", "-q", "drive", f"directory={self.root / 'drive'}", cwd=b)
         self.ok(self.sync(b))
-        self.assertEqual((b / "Knowledge/Reading/book/book.pdf").read_bytes(), PDF)
+        self.assertEqual((b / "Knowledge/ノート/book/book.pdf").read_bytes(), PDF)
 
     def test_binary_committed_to_git_is_moved_to_annex_without_changing_bytes(self):
         self.write(self.a, "pasted.png", PDF)
@@ -258,11 +258,11 @@ class SyncTests(unittest.TestCase):
 
 
     def test_empty_note_stays_in_git(self):
-        self.write(self.a, "Knowledge/Writing/empty.md", "")
+        self.write(self.a, "Knowledge/ノート/empty.md", "")
         self.git("add", "-A", cwd=self.a)
         self.git("commit", "-qm", "empty", cwd=self.a)
         self.ok(self.sync(self.a))
-        self.assertFalse(self.annexed(self.a, "Knowledge/Writing/empty.md"))
+        self.assertFalse(self.annexed(self.a, "Knowledge/ノート/empty.md"))
 
     def test_pdf_with_non_utf8_text_encoding_goes_to_annex(self):
         # Typst が出す PDF は libmagic で unknown-8bit になり、mimeencoding=binary には当たらない。

@@ -11,8 +11,8 @@ SK = ROOT / 'skeleton'
 TOOLS = os.environ.get('VAULT_TOOLS')
 OLD = ['Registry', 'Goals', 'Tasks', 'FleetingNote', 'Clippings', 'Drafts', 'BufferNotes', 'Reading/math', 'Reading/DB', 'Reading/art', 'Inbox/FleetingNote', 'Inbox/Clippings',
        'Resources/AI', 'Resources/サブスク', 'Resources/メール', 'Resources/住居', 'Resources/学校', 'Resources/絵',
-       'Wiki', 'Zettel', 'Reading', 'Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'attachments', 'references']
-NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/Reading', 'Knowledge/Writing', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeLogs/Sessions', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'Assets', 'Assets/attachments', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
+       'Wiki', 'Zettel', 'Reading', 'Writing', 'Knowledge/Reading', 'Knowledge/Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'attachments', 'references']
+NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/ノート', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeLogs/Sessions', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'Assets', 'Assets/attachments', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
 
 
 def run(*args, check=True):
@@ -42,8 +42,10 @@ class Layout(unittest.TestCase):
 
     def assert_current_guide(self, text):
         for phrase in ['従来の階層構造を維持', '元の同期コピーは当面',
-                       '旧環境から移行した', '移行前のチェック記号', '今回退避された']:
+                       '旧環境から移行した', '移行前のチェック記号', '今回退避された',
+                       'Knowledge/Reading', 'Knowledge/Writing', '~/Reading/Library']:
             self.assertNotIn(phrase, text)
+        self.assertIn('`Knowledge/ノート/`', text)
         self.assertIn('知識候補と、保存して参照するWebクリップを分けて置く。', text)
         self.assertIn('既存タスクの作成日や開始日などのメタデータはそのまま維持する。', text)
         self.assertIn('その PC だけに置くものは `.gitignore` に書く。', text)

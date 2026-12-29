@@ -19,7 +19,7 @@ Zettelkasten の方法論の情報源は https://zettelkasten.de/ 。既存ノ�
 
 ## 適用範囲
 
-このスキルの判定基準は、Wiki と Zettelに使う。読書の章メモや演習（`Knowledge/Reading/`）、実務資料（`LifeState/Admin/`、`updating-records`）、行動管理（`LifeState/Action/`、`LifeState/Someday/`、`LifeLogs/Archive/`、`reviewing-actions`）には適用せず、これらを Zettel の基準で除外・採用の判定対象としない。
+このスキルの判定基準は、Wiki と Zettelに使う。読書・演習・原稿（`Knowledge/ノート/`）、実務資料（`LifeState/Admin/`、`updating-records`）、行動管理（`LifeState/Action/`、`LifeState/Someday/`、`LifeLogs/Archive/`、`reviewing-actions`）には適用せず、これらを Zettel の基準で除外・採用の判定対象としない。
 
 ## 置き場
 
@@ -102,7 +102,7 @@ Zettel のタグは object tag だけにする。そのノートが実際に扱�
 ## 読書からの転用
 
 - 読書で得た理解を、資料をまたいで別のノートへつなぐのは、理解し終えたあとに行う。
-- 特定の問題の解答、証明の逐次の追跡、資料ごとの要約はReadingに残す。理解した体系の知識はWikiへ、読書から生まれた自分の考えはZettelへ転用する。
+- 特定の問題の解答、証明の逐次の追跡、資料ごとの要約や原稿作業は `Knowledge/ノート/` に残す。理解した体系の知識はWikiへ、読書や制作から生まれた自分の考えはZettelへ転用する。
 - 覚える必要があるものは Anki（間隔反復）へ回し、理解の記録は Vault に残す。
 - AI は、依頼されたときだけ知識ノートを下書きする。自分から作らない。数学の精読中と DB の読書中は、転用を自分から提案しない。
 - 読書から転用するときは、人間が範囲を指定し、人間の文を変えずに移す。出自と再調査は `AGENTS.md#常に守ること` に従う。
