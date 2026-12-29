@@ -7,6 +7,8 @@ import pymupdf
 
 from device import Document
 from exchange import sync
+from inkstate import identity, State
+from inkmerge import Book
 
 
 def pdf():
@@ -81,6 +83,8 @@ class Sync(unittest.TestCase):
         self.source.write_bytes(self.base)
         self.file.symlink_to(os.path.relpath(self.source, self.bag))
         self.run_sync()
+        self.base = self.source.read_bytes()
+        self.assertIsNotNone(identity(self.base))
 
     def test_handwriting(self):
         self.link()
@@ -88,12 +92,13 @@ class Sync(unittest.TestCase):
         self.paper.write("1", Path("本.pdf"), draw(self.base, "paper", 20))
         self.run_sync()
         merged = self.source.read_bytes()
-        self.assertEqual(merged, self.paper.read("1"))
+        self.assertEqual(State.read(Book(merged, "PC")), State.read(Book(self.paper.read("1"), "端末")))
         with pymupdf.open(self.file) as doc:
             page = doc[0]
             self.assertEqual(sorted(a.info["id"] for a in page.annots()), ["paper", "pc"])
+        revision = self.paper.rev
         self.run_sync()
-        self.assertEqual(self.paper.rev, 3)
+        self.assertEqual(self.paper.rev, revision)
 
     def test_move_link_and_remove_on_device(self):
         self.link()
@@ -110,11 +115,36 @@ class Sync(unittest.TestCase):
     def test_download_and_archive(self):
         doc = self.paper.create(Path("本.pdf"), self.base)
         self.run_sync()
+        self.base = self.paper.read(doc.id)
+        self.assertIsNotNone(identity(self.base))
         self.assertEqual(self.file.read_bytes(), self.base)
-        self.paper.remove(doc)
+        self.paper.remove(self.paper.docs[doc.id])
         self.run_sync()
         self.assertFalse(self.file.exists())
         self.assertEqual(next((self.cache / "removed").rglob("*.pdf")).read_bytes(), self.base)
+
+    def test_move_downloaded_note_to_library(self):
+        self.paper.create(Path(self.file.name), self.base)
+        self.run_sync()
+        self.file.rename(self.source)
+        self.file.symlink_to(self.source)
+        self.run_sync()
+        self.source.write_bytes(draw(self.source.read_bytes(), "line", 50))
+        self.run_sync()
+        self.assertIn((0, "line"), Book(self.paper.read("1"), "test").inks)
+        self.paper.remove(self.paper.docs["1"])
+        self.run_sync()
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.file.is_symlink())
+
+    def test_reject_replacement_with_different_note(self):
+        self.paper.create(Path(self.file.name), self.base)
+        self.run_sync()
+        self.file.rename(self.source)
+        self.source.write_bytes(draw(self.source.read_bytes(), "other", 60))
+        self.file.symlink_to(self.source)
+        with self.assertRaisesRegex(ValueError, "リンク先"):
+            self.run_sync()
 
     def test_local_rename_and_removal(self):
         self.file.write_bytes(self.base)
@@ -189,6 +219,72 @@ class Sync(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_sync(True)
         self.assertIn("1", self.paper.docs)
+
+    def test_second_pc_and_stale_replica(self):
+        self.base = draw(self.base, "A", 35)
+        self.link()
+        other = self.cache.parent / "second"
+        state = self.cache.parent / "second-state"
+        state.mkdir()
+        sync(other, state, self.paper)
+        stale = other / self.file.name
+        stale.write_bytes(draw(stale.read_bytes(), "C", 60))
+        with pymupdf.open(self.source) as doc:
+            page = doc[0]
+            page.delete_annot(page.first_annot)
+            changed = doc.tobytes()
+        self.source.write_bytes(draw(changed, "B", 45))
+        self.run_sync()
+        sync(other, state, self.paper)
+        self.run_sync()
+        for raw in [stale.read_bytes(), self.source.read_bytes(), self.paper.read("1")]:
+            book = Book(raw, "test")
+            self.assertEqual(set(book.inks), {(0, "B"), (0, "C")})
+            self.assertEqual(len(State.read(book).dead), 1)
+        self.assertFalse(list(self.cache.glob("*.pdf")))
+        self.assertFalse(list(state.glob("*.pdf")))
+
+    def test_interrupted_registration(self):
+        self.file.write_bytes(self.base)
+        self.paper.create(Path(self.file.name), self.base)
+        from unittest.mock import patch
+        with patch.object(self.paper, "write", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                self.run_sync()
+        self.assertIsNotNone(identity(self.file.read_bytes()))
+        self.run_sync()
+        self.assertEqual(self.file.read_bytes(), self.paper.read("1"))
+
+    def test_lost_ack_then_erase(self):
+        self.link()
+        self.source.write_bytes(draw(self.base, "pc", 40))
+        self.paper.write("1", Path(self.file.name), draw(self.base, "q", 30))
+        write = self.paper.write
+
+        def disconnect(*args):
+            write(*args)
+            raise ConnectionError
+
+        self.paper.write = disconnect
+        with self.assertRaises(ValueError):
+            self.run_sync()
+        self.paper.write = write
+        with pymupdf.open(self.source) as doc:
+            page = doc[0]
+            page.delete_annot(page.first_annot)
+            changed = doc.tobytes()
+        self.source.write_bytes(changed)
+        self.run_sync()
+        self.assertEqual(set(Book(self.paper.read("1"), "test").inks), {(0, "q")})
+
+    def test_missing_state_after_registration(self):
+        self.link()
+        untagged = draw(pdf(), "other", 30)
+        self.source.write_bytes(untagged)
+        with self.assertRaises(ValueError):
+            self.run_sync()
+        self.assertEqual(self.source.read_bytes(), untagged)
+        self.assertEqual(self.paper.read("1"), self.base)
 
     def test_wrong_device(self):
         self.link()

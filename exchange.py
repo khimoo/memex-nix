@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
-import pymupdf
+import inkstate
 
 
 def move(source, target):
@@ -45,12 +45,6 @@ def safe(root, path, *, leaf_link=False):
     return target
 
 
-def validate(data):
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
-        if not doc.is_pdf or not doc.page_count or doc.is_repaired:
-            raise ValueError("PDFが不完全です")
-
-
 def inode(path):
     info = path.lstat()
     return [info.st_dev, info.st_ino]
@@ -70,6 +64,8 @@ class Link:
     base: str
     stamp: list[int]
     target: str | None
+    remote_hash: str | None = None
+    document: str | None = None
 
 
 class Exchange:
@@ -95,39 +91,77 @@ class Exchange:
                  "links": {k: asdict(v) for k, v in self.links.items()}}
         atomic(self.record, json.dumps(state).encode(), True)
 
-    def snapshot(self, data):
-        key = sha(data)
-        path = self.cache / (key + ".pdf")
-        if not path.exists():
-            atomic(path, data)
-        return key
-
-    def remember(self, doc, data):
+    def remember(self, doc, local, remote):
         file = safe(self.shelf, doc.path, leaf_link=True)
         target = original(file)
-        if target.read_bytes() != data:
+        if target.read_bytes() != local:
             raise ValueError("同期中に PC の PDF が変更されました")
-        self.links[doc.id] = Link(str(doc.path), doc.revision, self.snapshot(data),
-                                  inode(file), str(target) if file.is_symlink() else None)
+        self.device.check(doc)
+        self.links[doc.id] = Link(str(doc.path), doc.revision, sha(local),
+                                  inode(file), str(target) if file.is_symlink() else None,
+                                  sha(remote), inkstate.identity(local))
         self.save()
+
+    def reconcile(self, file, target, doc, local, remote, document=None):
+        def write(side, expected, data):
+            nonlocal doc, local, remote
+            self.device.check(doc)
+            if original(file) != target or target.read_bytes() != local:
+                raise ValueError("同期中に PC の PDF が変更されました")
+            if side:
+                if self.device.read(doc.id) != expected:
+                    raise ValueError("同期中に端末の PDF が変更されました")
+                doc = self.device.write(doc.id, doc.path, data)
+                remote = data
+            else:
+                if expected != local:
+                    raise ValueError("同期中に PC の PDF が変更されました")
+                atomic(target, data, True)
+                local = data
+
+        if document is None:
+            # An interrupted first registration can leave only one copy tagged.
+            pending = self.cache / ("init-" + sha(doc.id.encode()) + ".json")
+            if local == remote and inkstate.identity(local) is None:
+                data = inkstate.initialize(local)
+                atomic(pending, json.dumps([sha(local), sha(data)]).encode(), True)
+                write(0, local, data)
+            if pending.exists():
+                if json.loads(pending.read_text()) == [sha(remote), sha(local)]:
+                    write(1, remote, local)
+                pending.unlink()
+            if not inkstate.identity(local) or not inkstate.identity(remote):
+                raise ValueError("同じ場所に同期元を確認できない PDF があります")
+        inkstate.exchange(local, remote, write, document)
+        return doc, local, remote
 
     def add(self, path, doc):
         file = safe(self.shelf, path, leaf_link=True)
         if doc:
-            data = self.device.read(doc.id)
-            validate(data)
+            remote = self.device.read(doc.id)
             self.device.check(doc)
             if os.path.lexists(file):
-                if original(file).read_bytes() != data:
-                    raise ValueError("同じ場所に別の PDF があります")
+                target = original(file)
+                doc, local, remote = self.reconcile(file, target, doc, target.read_bytes(), remote)
             else:
+                local = inkstate.checkpoint(remote)
+                if local != remote:
+                    self.device.check(doc)
+                    doc = self.device.write(doc.id, path, local)
+                    remote = local
                 file.parent.mkdir(parents=True, exist_ok=True)
-                atomic(file, data)
+                atomic(file, local)
         else:
-            data = original(file).read_bytes()
-            validate(data)
-            doc = self.device.create(path, data)
-        self.remember(doc, data)
+            target = original(file)
+            raw = target.read_bytes()
+            local = inkstate.checkpoint(raw)
+            if original(file) != target or target.read_bytes() != raw:
+                raise ValueError("同期中に PC の PDF が変更されました")
+            if local != raw:
+                atomic(target, local, True)
+            remote = local
+            doc = self.device.create(path, remote)
+        self.remember(doc, local, remote)
 
     def update(self, key, link, doc, path, remove):
         old = Path(link.path)
@@ -135,7 +169,7 @@ class Exchange:
             if doc:
                 if not remove:
                     raise ValueError("端末からの削除を保留しています")
-                if doc.path != old or sha(self.device.read(key)) != link.base:
+                if doc.path != old or sha(self.device.read(key)) != (link.remote_hash or link.base):
                     raise ValueError("削除と編集が競合しています")
                 if os.path.lexists(self.shelf / old):
                     raise ValueError("削除の確認中に PC の PDF が復元されました")
@@ -145,9 +179,12 @@ class Exchange:
             return
         file = safe(self.shelf, path, leaf_link=True)
         target = original(file)
-        if (str(target) if file.is_symlink() else None) != link.target:
-            raise ValueError("リンク先が変わりました")
         local = target.read_bytes()
+        if (str(target) if file.is_symlink() else None) != link.target:
+            # A downloaded note may be moved into a library and linked back.
+            if not (doc and path == old and link.target is None and file.is_symlink()
+                    and sha(local) == link.base):
+                raise ValueError("リンク先が変わりました")
         if not doc:
             if path != old or sha(local) != link.base:
                 raise ValueError("削除と編集が競合しています")
@@ -173,34 +210,16 @@ class Exchange:
         dest = safe(self.shelf, new, leaf_link=True)
         if dest != file and os.path.lexists(dest):
             raise ValueError("移動先に別の資料があります")
-        if (path == old == doc.path and doc.revision == link.revision
+        if (link.document and path == old == doc.path and doc.revision == link.revision
                 and sha(local) == link.base and inode(file) == link.stamp):
             return
-        base = (self.cache / (link.base + ".pdf")).read_bytes()
-        if sha(base) != link.base:
-            raise ValueError("同期の基準データが破損しています")
-        remote = base if doc.revision == link.revision else self.device.read(key)
-        data = remote if local == base else local
-        if local != base and remote != base and local != remote:
-            from inkmerge import merge
-            self.snapshot(local)
-            self.snapshot(remote)
-            data = merge(base, local, remote)
-        validate(data)
-        if original(file) != target or target.read_bytes() != local:
-            raise ValueError("同期中に PC の PDF が変更されました")
+        remote = self.device.read(key)
+        doc, local, remote = self.reconcile(file, target, doc, local, remote, link.document)
         self.device.check(doc)
         if doc.path != new:
             doc = self.device.rename(doc, new)
-        if remote != data:
-            self.device.check(doc)
-            if self.device.read(key) != remote:
-                raise ValueError("同期中に端末の PDF が変更されました")
-            doc = self.device.write(key, new, data)
         if original(file) != target or target.read_bytes() != local:
             raise ValueError("同期中に PC の PDF が変更されました")
-        if local != data:
-            atomic(target, data, True)
         if dest != file:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if file.is_symlink():
@@ -208,7 +227,7 @@ class Exchange:
                 file.unlink()
             else:
                 move(file, dest)
-        self.remember(doc, data)
+        self.remember(doc, local, remote)
 
 
 def scan(root):
