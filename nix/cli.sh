@@ -71,7 +71,7 @@ case "${1:---help}" in
     require_vault "$vault"
     git --no-optional-locks -C "$vault" status --short --branch
     if [[ -z ${sync:-} ]]; then
-      echo "添付ファイルの同期は無効です"
+      echo "git-annex による同期は無効です"
     elif git -C "$vault" config --get annex.uuid >/dev/null &&
          git -C "$vault" config --get "remote.$remote.annex-uuid" >/dev/null; then
       echo "git-annex 設定済み  $remote"

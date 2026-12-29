@@ -20,7 +20,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "memex";
-  runtimeInputs = [ pkgs.coreutils pkgs.git pkgs.git-annex pkgs.openssh pkgs.rsync pkgs.findutils ];
+  runtimeInputs = [ pkgs.coreutils pkgs.git pkgs.openssh pkgs.rsync pkgs.findutils ] ++ lib.optional syncEnabled pkgs.git-annex;
   text = ''
     vault=${if vaultDir == null then ''"$HOME/memex"'' else lib.escapeShellArg vaultDir}
     remote=${lib.escapeShellArg annexRemote}

@@ -31,6 +31,7 @@ let
   };
 
   obsidianPackage = import ./obsidian.nix {
+    syncEnabled = cfg.sync.enable;
     pkgs = import pkgs.path {
       inherit (pkgs.stdenv.hostPlatform) system;
       config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "obsidian" "obsidian-memex" ];
@@ -140,7 +141,7 @@ in
         default = cfg.obsidian.enable;
         defaultText = "obsidian.enable";
         description = ''
-          Obsidian 本体(git と git-annex を PATH に載せたラッパー)を home.packages に入れる。
+          Obsidian 本体(同期を有効にした場合のみ git-annex を含むラッパー)を home.packages に入れる。
           既に別の経路で Obsidian を入れている環境では false にして衝突を避ける。
         '';
       };
