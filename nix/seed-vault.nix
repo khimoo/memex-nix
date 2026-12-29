@@ -58,7 +58,7 @@ pkgs.writeShellApplication {
       dest="$vault/$rel"
       if [ -e "$dest" ] || [ -L "$dest" ]; then continue; fi
       case "$rel" in
-        .gitattributes|.gitkeep|*/.gitkeep) source= ;;
+        Desks/.gitignore|.gitattributes|.gitkeep|*/.gitkeep) source= ;;
         *) source="$link_source" ;;
       esac
       if [ -n "$source" ]; then

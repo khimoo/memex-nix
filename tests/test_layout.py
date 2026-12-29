@@ -11,8 +11,8 @@ SK = ROOT / 'skeleton'
 TOOLS = os.environ.get('VAULT_TOOLS')
 OLD = ['Registry', 'Goals', 'Tasks', 'FleetingNote', 'Clippings', 'Drafts', 'BufferNotes', 'Reading/math', 'Reading/DB', 'Reading/art', 'Inbox/FleetingNote', 'Inbox/Clippings',
        'Resources/AI', 'Resources/サブスク', 'Resources/メール', 'Resources/住居', 'Resources/学校', 'Resources/絵',
-       'Wiki', 'Zettel', 'Reading', 'Writing', 'Knowledge/Reading', 'Knowledge/Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'attachments', 'references']
-NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/ノート', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeLogs/Sessions', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'Assets', 'Assets/attachments', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
+       'Wiki', 'Zettel', 'Reading', 'Writing', 'Knowledge/Reading', 'Knowledge/Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'Assets', 'references']
+NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/ノート', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeLogs/Sessions', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'attachments', 'Desks', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
 
 
 def run(*args, check=True):
@@ -103,7 +103,7 @@ class Layout(unittest.TestCase):
         self.assertEqual(config['trigger_on_file_creation_mode'], 'folder')
         self.assertEqual(config['folder_templates'], [])
         ignored = {item['folder'] for item in config['ignore_folders_on_creation']}
-        self.assertTrue({'Inbox', 'Knowledge', 'LifeLogs', 'LifeState/Admin', 'Assets', 'System', '.scratch'} <= ignored)
+        self.assertTrue({'Inbox', 'Knowledge', 'LifeLogs', 'LifeState/Admin', 'attachments', 'System', '.scratch'} <= ignored)
         self.assertFalse(config['startup_templates'])
         self.assertFalse(config['user_scripts_folder'])
         self.assertIn('templater-obsidian', json.loads((SK/'.obsidian/community-plugins.json').read_text()))
@@ -124,7 +124,7 @@ class Layout(unittest.TestCase):
                 self.assertTrue((vault/name).is_dir(), name)
             for name in OLD:
                 self.assertFalse((vault/name).exists(), name)
-            self.assertNotEqual(run('git', '-C', str(vault), 'check-ignore', 'Assets/attachments/source.pdf', check=False).returncode, 0)
+            self.assertNotEqual(run('git', '-C', str(vault), 'check-ignore', 'attachments/source.pdf', check=False).returncode, 0)
             for name in ['_scratch/output.txt']:
                 self.assertEqual(run('git', '-C', str(vault), 'check-ignore', name).returncode, 0)
             (vault/'Home.md').write_text('user content\n')

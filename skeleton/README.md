@@ -15,7 +15,8 @@
 | `LifeLogs/Dailies/`・`LifeLogs/Reviews/`        | 日々の記録やログ、週次・月次の振り返りを行う                                    |
 | `LifeLogs/Archive/`                    | 今後の対応がなく、経緯や結果を参照するために残す取り組みを配置する。                      |
 | `LifeState/Admin/`                 | 今は忘れていたいが、忘れては困る対象（契約・機器・住まいなど）。事実や根拠・原本へのリンク、変更履歴と、その対象の用事を本文に記述する。 |
-| `Assets/attachments/` | Obsidianで貼り付けた画像などの添付。その他の資料は用途に合わせて配置する |
+| `Desks/` | 机ごとの作業場所。Gitで管理する形式は `Desks/.gitignore` で指定する |
+| `attachments/` | Obsidianで貼り付けた画像などの添付。その他の資料は用途に合わせて配置する |
 | `System/`                    | システム設計、計画、規則台帳、失敗記録、Bases、共有参照などを管理する                     |
 | `.scratch/`                  | AIの作業出力、中間成果物、退避ファイル、検証ログなどを一時保管する。Git管理外                 |
 
@@ -44,7 +45,7 @@
 
 ## 保存とAI指示
 
-資料の配置、Git管理、同期、本文での表示は別々に判断する。クリップボードから貼った画像とドラッグ＆ドロップの添付は、Obsidian標準の保存先 `Assets/attachments/` を使う。その他の資料は使う文脈に合わせて置き場所を決める。原本の保護と出典の示し方は [AGENTS.md](AGENTS.md#常に守ること)、保存の判断は `.agents/skills/restructuring-vault/SKILL.md#資料の保存` に従う。
+資料の配置、Git管理、同期、本文での表示は別々に判断する。クリップボードから貼った画像とドラッグ＆ドロップの添付は、このVaultの保存先 `attachments/` を使う。その他の資料は使う文脈に合わせて置き場所を決める。原本の保護と出典の示し方は [AGENTS.md](AGENTS.md#常に守ること)、保存の判断は `.agents/skills/restructuring-vault/SKILL.md#資料の保存` に従う。
 
 ノートはGitで、画像やPDFなどのバイナリの中身はgit-annexでDriveに置く。保存先は `.gitattributes` の `annex.largefiles` で決まり、置き場所には左右されない。その PC だけに置くものは `.gitignore` に書く。既に追跡しているファイルには効かないので、`git rm --cached` で追跡から外す。初期化の手順は [memex-nix README](https://github.com/khimoo/memex-nix#readme) を参照する。
 

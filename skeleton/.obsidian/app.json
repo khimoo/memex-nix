@@ -6,7 +6,7 @@
   ],
   "vimMode": false,
   "showUnsupportedFiles": true,
-  "attachmentFolderPath": "Assets/attachments",
+  "attachmentFolderPath": "attachments",
   "useMarkdownLinks": false,
   "pdfExportSettings": {
     "pageSize": "A4",
