@@ -1,0 +1,18 @@
+[package]
+name = "book-map"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+rusqlite = "0.37"
+gtk = { package = "gtk4", version = "=0.10.3", features = ["v4_10"] }
+
+[profile.dev]
+debug = 0
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
