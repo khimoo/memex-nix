@@ -8,7 +8,7 @@
 
 - `Home.md` 今日の行動、期限、振り返り漏れ、未処理の入口。`Inbox/` 思いつきとWebクリップ。
 - `Knowledge/` 知識と原稿。`Wiki/` 学問・技術・歴史などの体系の知識を抽象度の階層で置く。`Zettel/` 自分の経験と思考から生まれた知識（考察、手順、判断、出会った人物や作品）と構造ノート。`ノート/` 読書・訳文・精読・演習・調査・原稿と材料。単発は直置き、複数枚はテーマや資料が分かる日本語名のフォルダに置き（入口は同名 `.md`、`index.md` は作らない）、訳文や演習を一つの本に強制所属させない。
-- `LifeLogs/` 日々の記録。`Dailies/` 日次記録。`Reviews/` 週次・月次の振り返り。`Sessions/` AIセッションの記録。`Archive/` 今後の対応がなく、経緯や結果を参照するために残す取り組み。
+- `LifeLogs/` 日々の記録。`Dailies/` 日次記録。`Reviews/` 週次・月次の振り返り。`Archive/` 今後の対応がなく、経緯や結果を参照するために残す取り組み。
 - `LifeState/` 今の注意の向け方で分類する。`Action/` 今、能動的に注意を向けている対象。`Admin/` 今は忘れていたいが、忘れては困る対象（契約、住まい、学校の事務など）。`Someday/` 実施を約束していないが、選択肢として残したい取り組み。注意の向け方が変わったら移動する。
 - `attachments/` 添付などの資料。資料の配置・Git管理・同期・表示は `.agents/skills/restructuring-vault/SKILL.md#資料の保存` に従う。
 - `System/` 規則台帳、失敗記録、設計、計画、Bases、テンプレート、共有の参照資料。`.scratch/` AIの作業出力と変換の中間物（Git管理外。通常は消してよいが、移行の退避・評価記録は保存期限が決まるまで保持）。
@@ -40,7 +40,6 @@
 - DB 実装の本を読み、予想と計測を検証する → `db-predict-measure`
 - 手書きノートを清書する → `transcribe-handwritten-note`
 - タスク、振り返り、長期ゴールを扱う → `reviewing-actions`
-- AI セッションを要約する、セッションの目録を扱う → `summarizing-sessions`
 - 実務資料を更新する → `updating-records`
 - ジャズの練習を相談する → `jazz-mentor`
 - 楽譜の画像を MusicXML にする → `score-image-to-musicxml`

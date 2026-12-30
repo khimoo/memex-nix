@@ -12,7 +12,7 @@ TOOLS = os.environ.get('VAULT_TOOLS')
 OLD = ['Registry', 'Goals', 'Tasks', 'FleetingNote', 'Clippings', 'Drafts', 'BufferNotes', 'Reading/math', 'Reading/DB', 'Reading/art', 'Inbox/FleetingNote', 'Inbox/Clippings',
        'Resources/AI', 'Resources/サブスク', 'Resources/メール', 'Resources/住居', 'Resources/学校', 'Resources/絵',
        'Wiki', 'Zettel', 'Reading', 'Writing', 'Knowledge/Reading', 'Knowledge/Writing', 'Action', 'Dailies', 'Reviews', 'Resources', 'Templates', 'Originals', 'Assets', 'references']
-NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/ノート', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeLogs/Sessions', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'attachments', 'Desks', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
+NEW = ['Knowledge', 'Knowledge/Wiki', 'Knowledge/Zettel', 'Knowledge/ノート', 'Inbox', 'LifeLogs', 'LifeLogs/Dailies', 'LifeLogs/Reviews', 'LifeState', 'LifeState/Action', 'LifeState/Admin', 'attachments', 'Desks', 'System', 'System/Templates', 'System/設計', 'System/計画', 'System/Bases', 'System/参照', '_scratch']
 
 
 def run(*args, check=True):
@@ -80,8 +80,7 @@ class Layout(unittest.TestCase):
 
     def test_daily_template_dependencies_are_distributed(self):
         daily = (SK/'System/Templates/TemplateDailyJournal.md').read_text()
-        self.assertIn('セッション.base', daily)
-        self.assertTrue((SK/'System/Bases/セッション.base').is_file())
+        self.assertIn('System/Views/daily-edits', daily)
         self.assertTrue((SK/'System/Views/daily-edits/view.js').is_file())
 
     def test_property_types_and_active_queries_match_redesign(self):

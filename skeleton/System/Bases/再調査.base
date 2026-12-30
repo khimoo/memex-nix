@@ -9,9 +9,7 @@ views:
             - file.inFolder("Inbox")
             - file.inFolder("Knowledge")
             - file.inFolder("LifeState")
-            - and:
-                - file.inFolder("LifeLogs")
-                - '!file.inFolder("LifeLogs/Sessions")'
+            - file.inFolder("LifeLogs")
             - file.path == "Home.md"
             - file.path == "README.md"
     order:
