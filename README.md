@@ -40,6 +40,45 @@ Home Manager では `services.memex.sync.enable = true;` を追加します。�
 
 `services.memex.sync.autoSync = true;` を追加すると、Git の HEAD の変更時と定期的に同期します。既定の間隔は15分です。Linux では systemd のユーザーサービス、macOS では launchd を使います。
 
+## 読書環境のツール
+
+`packages/` に3つのツールを収めています。使い方は各 README を参照してください。対応する環境は x86_64-linux です。
+
+| パッケージ | 用途 |
+|---|---|
+| [book-map](packages/book-map/README.md) | PDF・画像・テキストを机に並べて読む |
+| [library-sync](packages/library-sync/README.md) | 資料フォルダを2台の PC で共有し、バックアップする |
+| [quaderno-sync](packages/quaderno-sync/README.md) | QUADERNO と PDF を同期する。`merge-ink` は手書きを統合する |
+
+```sh
+nix run github:khimoo/memex-nix#book-map
+```
+
+各ディレクトリは単独の flake です。`packages/<名前>` で `nix build` と `nix flake check` を実行できます。各ツールの nixpkgs を更新したら、ルートでも `nix flake update <名前>` を実行します。
+
+Home Manager では `homeModules.reading-desk` が library-sync と quaderno-sync をつなぎます。本棚と端末用フォルダは `services.reading-desk.root`（既定は `~/Reading`）の下に置きます。Vault に置くには、`homeModules.memex` と `homeModules.reading-in-memex` も読み込みます。
+
+```nix
+{
+  imports = with inputs.memex-nix.homeModules; [ memex reading-desk reading-in-memex ];
+  home.packages = [ inputs.memex-nix.packages.x86_64-linux.book-map ];
+  services.memex.enable = true;
+  services.reading-desk = {
+    enable = true;
+    inMemex = true;
+  };
+  services.library-sync = {
+    node = "desktop";
+    repository = "rclone:gdrive:Library";
+    passwordFile = "/home/me/.config/library-sync/password";
+    collections.attachments.repository = "rclone:gdrive:attachments";
+    collections.desks.repository = "rclone:gdrive:Desks";
+  };
+}
+```
+
+`reading-desk` は library-sync と quaderno-sync の Home Manager モジュールを含みます。それぞれを単独で使う場合は `homeModules.library-sync` と `homeModules.quaderno-sync` を読み込みます。
+
 ## 手元のコピーを保存する
 
 Obsidian と同期処理が Vault を更新していないときに実行します。保存先と復元先には Vault の外の未使用のパスを指定します。

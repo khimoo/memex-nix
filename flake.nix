@@ -1,11 +1,15 @@
 {
-  description = "memex の home-manager モジュール。Obsidian、vault の骨格、ホワイトリスト式 Drive 同期を提供する";
+  description = "memex の home-manager モジュール。Obsidian、vault の骨格、ホワイトリスト式 Drive 同期と、読書環境のツール(packages/)を提供する";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+    # 単独でもビルドできる flake。それぞれが検証済みの nixpkgs を固定しているので follows しない。
+    book-map.url = "path:./packages/book-map";
+    library-sync.url = "path:./packages/library-sync";
+    quaderno-sync.url = "path:./packages/quaderno-sync";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, book-map, library-sync, quaderno-sync }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -33,6 +37,13 @@
     {
       homeModules.memex = import ./nix/hm-module.nix;
       homeModules.default = self.homeModules.memex;
+      homeModules.library-sync = library-sync.homeModules.default;
+      homeModules.quaderno-sync = quaderno-sync.homeModules.default;
+      homeModules.reading-desk = import ./nix/reading-desk.nix {
+        librarySync = library-sync;
+        quadernoSync = quaderno-sync;
+      };
+      homeModules.reading-in-memex = import ./nix/reading-in-memex.nix;
 
       packages = forAllSystems (system: {
         default = self.packages.${system}.memex;
@@ -41,7 +52,14 @@
         init-vault = initVaultFor system;
         vault-skeleton = skeletonFor system;
         obsidian = obsidianFor system;
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        book-map = book-map.packages.${system}.default;
+        library-sync = library-sync.packages.${system}.default;
+        quaderno-sync = quaderno-sync.packages.${system}.default;
+        inherit (quaderno-sync.packages.${system}) merge-ink;
       });
+
+      devShells.x86_64-linux.book-map = book-map.devShells.x86_64-linux.default;
 
       checks = forAllSystems (system:
         let
@@ -76,6 +94,11 @@
             python3 ${./tests/test_layout.py} -v
             touch $out
           '';
+        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # cargo test はパッケージのビルドの中で走る。
+          book-map = book-map.packages.${system}.default;
+          library-sync = library-sync.checks.${system}.sync;
+          quaderno-sync = quaderno-sync.checks.${system}.sync;
         });
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixpkgs-fmt);
