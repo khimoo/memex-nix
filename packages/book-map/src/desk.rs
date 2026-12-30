@@ -2,7 +2,7 @@
 
 use crate::{
     annotations::Id,
-    contents::{Contents, PageRef},
+    contents::{self, Contents, PageRef},
     export,
     icons::{IconKind, draw_icon},
     ink::{PdfTarget, Stroke, compact},
@@ -10,16 +10,18 @@ use crate::{
     pages::{PAGE_H, PAGE_W, Pages},
     pdf::Renderer,
     place::{Place, Source, copy_of, ext},
+    stack::{Change, Sheet, Stack},
     view::{CameraAnim, MAX_ZOOM, MIN_ZOOM, Rect, View},
 };
 use gtk::{gdk, glib, graphene, gsk, pango, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    rc::Rc,
+    time::{Duration, Instant, SystemTime},
 };
 
 const WIDTH: f64 = 600.;
@@ -32,6 +34,10 @@ const SCROLLED_PAGE: f64 = WIDTH * 840. / PAGE_W;
 /// How many sheets a stack shows behind its front page, and how far apart.
 const SHEETS: i32 = 8;
 const SHEET: (f64, f64) = (30., 26.);
+/// How long a press or a drag must rest before it takes a page off or joins two stacks.
+const HOLD: Duration = Duration::from_millis(500);
+/// How long the sheets of a stack move when it turns, in seconds.
+const TURN: f64 = 0.18;
 /// Screen sizes. They stay the same at every zoom.
 const STRIP: f64 = 30.;
 const BUTTON: f64 = 28.;
@@ -41,27 +47,56 @@ const CLICK: f64 = 6.;
 const DESK: gdk::RGBA = gdk::RGBA::new(0.102, 0.114, 0.137, 1.);
 const TEXT: gdk::RGBA = gdk::RGBA::new(0.96, 0.965, 0.98, 0.9);
 const FAINT: gdk::RGBA = gdk::RGBA::new(0.96, 0.965, 0.98, 0.3);
+const DARK: gdk::RGBA = gdk::RGBA::new(0.13, 0.16, 0.19, 1.);
+const ACCENT: gdk::RGBA = gdk::RGBA::new(1., 0.48, 0.39, 1.);
+
+const GONE: &str = "資料が見つかりません";
+const BROKEN: &str = "PDFを開けませんでした";
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Card {
-    source: Source,
+    /// The history finds a card by this number, since a card that moves comes to the top.
+    #[serde(skip)]
+    id: u64,
+    #[serde(flatten)]
+    item: Item,
     x: f64,
     y: f64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+enum Item {
+    Stack(Stack),
+    File(File),
+}
+/// An image, a text, or a file that cannot be read.
+#[derive(Serialize, Deserialize, Clone)]
+struct File {
+    source: Source,
     scroll: f64,
-    /// The page of a PDF that is on top, counted from 0.
+    #[serde(flatten)]
+    old: OldPdf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact")]
+    ink: Vec<Stroke>,
+    #[serde(skip)]
+    stamp: Option<Stamp>,
+    #[serde(skip)]
+    kind: Kind,
+}
+/// How older versions saved a PDF. It becomes a stack as soon as the PDF can be read.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct OldPdf {
+    /// The page on top, counted from 0. The first versions saved only `scroll`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    page: Option<i32>,
-    /// The state of the PDF that `page` counts in. Older versions did not save it.
+    page: Option<usize>,
+    /// The state of the PDF that `page` counts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     near: Vec<String>,
-    /// One page that was taken out of a PDF, not the whole stack.
+    /// One page, not the whole PDF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     single: bool,
-    /// Ink on an image or a text. Ink on a PDF is in the notebook of the PDF.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact")]
-    ink: Vec<Stroke>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Layout {
@@ -95,18 +130,29 @@ impl Stamp {
     }
 }
 
+#[derive(Clone)]
 enum Kind {
-    Pdf(PathBuf),
     Image(gdk::Texture),
     Text(pango::Layout),
     Missing(&'static str),
 }
-struct Content {
+impl Default for Kind {
+    fn default() -> Self {
+        Self::Missing(GONE)
+    }
+}
+/// What a stack finds at the source of its pages.
+struct Link {
     stamp: Option<Stamp>,
-    kind: Kind,
-    /// The page of the card as the PDF is now. None if the PDF does not have it any more,
-    /// or if more than one page could be it.
-    page: Option<i32>,
+    error: Option<&'static str>,
+}
+/// Returns what is at `source` now, if that is not `known`.
+fn look(place: &Place, source: &Source, known: Option<&Stamp>) -> Option<Option<Stamp>> {
+    if known.is_some_and(|s| Stamp::new(s.path.clone()).as_ref() == Some(s)) {
+        return None;
+    }
+    let found = source.resolve(place).and_then(Stamp::new);
+    (known.is_some() || found.is_some()).then_some(found)
 }
 fn read(path: &Path, context: &pango::Context) -> Result<Kind, &'static str> {
     let bytes = fs::read(path).map_err(|_| "資料を読み込めませんでした")?;
@@ -142,16 +188,18 @@ struct Doc {
     notes: Result<Notebook, String>,
 }
 
-/// One step of the history. Cards are counted by their position, so every change to the
-/// number of cards must be a step here.
+/// One step of the history. Cards have the number `Card::id`.
 enum Edit {
     /// The PDF keeps the step in its own notebook.
     Pdf(PathBuf),
-    Ink(Option<usize>, Stroke),
-    Clear(Option<usize>, Vec<Stroke>),
-    Add(Card),
-    Remove(usize, Card),
-    Move(usize, (f64, f64), (f64, f64)),
+    Ink(Option<u64>, Stroke),
+    Clear(Option<u64>, Vec<Stroke>),
+    /// Cards that came to the desk, left it, or got other pages. A card can be on both sides.
+    Swap {
+        gone: Vec<Card>,
+        new: Vec<Card>,
+    },
+    Move(u64, (f64, f64), (f64, f64)),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,19 +220,12 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     Desk,
-    Preview,
     Slider(usize),
     Title(usize),
     Button(usize, Action),
     Body(usize),
 }
 
-/// The page that the slider of a stack lifts out.
-#[derive(Clone, Copy)]
-struct Preview {
-    card: usize,
-    page: i32,
-}
 struct Writing {
     card: Option<usize>,
     stroke: Stroke,
@@ -193,29 +234,47 @@ struct Writing {
 }
 enum Grab {
     None,
+    /// A press on a card that did not move yet. If it rests, it takes the front page off.
+    Hold {
+        card: usize,
+        title: bool,
+        at: (f64, f64),
+        since: Instant,
+    },
     Pan {
         at: (f64, f64),
         from: (f64, f64),
     },
-    Card {
-        card: usize,
-        at: (f64, f64),
-        from: (f64, f64),
-        new: bool,
-    },
-    Pull {
-        at: (f64, f64),
-        area: Rect,
-        page: Preview,
-    },
+    Drag(Drag),
     Slide(usize),
     Press(usize, Action),
     Write(Writing),
 }
+/// The last card of the desk moves with the pointer.
+struct Drag {
+    /// Where the pointer and the card were.
+    at: (f64, f64),
+    from: (f64, f64),
+    /// The stack that this page was taken off, as it was before.
+    stack: Option<Card>,
+    /// Whether the page was already beside that stack. Until then it still belongs there.
+    away: bool,
+    /// Where the pointer rests, and since when.
+    rest: ((f64, f64), Instant),
+    /// The stack that takes this one in when the pointer lets go.
+    onto: Option<u64>,
+}
+/// The sheets of a stack that move because it turned.
+struct Turning {
+    card: u64,
+    /// How deep the front sheet was when it started to move.
+    from: f64,
+    started: Instant,
+}
 pub enum Command {
     Hide(PathBuf, Id),
     ClearNotes(PathBuf),
-    ClearInk(Option<usize>),
+    ClearInk(Option<u64>),
     /// Puts the handwriting of a lost page on this page.
     Rescue(PathBuf, PageRef, i32),
     DiscardLost(PathBuf),
@@ -270,9 +329,12 @@ pub struct Desk {
     layout: Layout,
     changed: bool,
     unsaved: bool,
-    /// One for each card of the layout.
-    contents: Vec<Content>,
+    cards: u64,
+    /// Where the pages of the stacks come from.
+    links: HashMap<Rc<Source>, Link>,
     docs: HashMap<PathBuf, Doc>,
+    /// Every state of a PDF that was read in this session.
+    states: HashMap<String, contents::Pages>,
     /// Where the notebooks of the PDFs are.
     shelf: Shelf,
     undo: Vec<Edit>,
@@ -281,16 +343,17 @@ pub struct Desk {
     size: (f64, f64),
     anim: Option<CameraAnim>,
     dirty: bool,
-    preview: Option<Preview>,
     grab: Grab,
     wheel: f64,
+    turning: Option<Turning>,
+    /// The stack whose slider is in use. It shows the number of its page there.
+    slider: Option<u64>,
     pub selected: Option<(usize, Id)>,
     pub message: String,
 }
 
 impl Desk {
     pub fn new(desk: Opened, data: PathBuf, context: pango::Context) -> Self {
-        let cards = desk.layout.cards.len();
         let mut d = Self {
             shelf: Shelf::new(&desk.place, &data),
             place: desk.place,
@@ -299,24 +362,27 @@ impl Desk {
             layout: desk.layout,
             changed: false,
             unsaved: false,
-            contents: vec![],
+            cards: 0,
+            links: HashMap::new(),
             docs: HashMap::new(),
+            states: HashMap::new(),
             undo: vec![],
             redo: vec![],
             context,
             size: (0., 0.),
             anim: None,
             dirty: true,
-            preview: None,
             grab: Grab::None,
             wheel: 0.,
+            turning: None,
+            slider: None,
             selected: None,
             message: String::new(),
         };
-        for i in 0..cards {
-            let content = d.load(i);
-            d.contents.push(content);
+        for i in 0..d.layout.cards.len() {
+            d.layout.cards[i].id = d.number();
         }
+        d.read_files();
         d
     }
 
@@ -327,10 +393,11 @@ impl Desk {
         if !self.changed {
             return Ok(());
         }
-        for doc in self.docs.values() {
-            let layout = Some(&doc.contents.layout);
-            if self.layout.cards.iter().any(|c| c.at.as_ref() == layout) {
-                self.shelf.keep(&doc.contents)?;
+        let sheets = self.stacks().flat_map(|(_, s)| s.sheets());
+        let used: HashSet<_> = sheets.map(|s| &s.page.at).collect();
+        for (at, pages) in &self.states {
+            if used.contains(at) {
+                self.shelf.keep(at, pages)?;
             }
         }
         let bytes = serde_json::to_vec_pretty(&self.layout).map_err(|e| e.to_string())?;
@@ -398,68 +465,239 @@ impl Desk {
         }
     }
 
-    fn load(&mut self, i: usize) -> Content {
-        let path = self.layout.cards[i].source.resolve(&self.place);
-        let Some(stamp) = path.and_then(Stamp::new) else {
-            return Content {
-                stamp: None,
-                kind: Kind::Missing("資料が見つかりません"),
-                page: None,
+    /// Reads the files that are new on the desk or changed on the disk.
+    fn read_files(&mut self) {
+        let mut pdfs = vec![];
+        for card in &mut self.layout.cards {
+            let Item::File(file) = &mut card.item else {
+                continue;
             };
-        };
-        let kind = if ext(&stamp.path) == "pdf" {
-            self.open_pdf(&stamp)
-        } else {
-            read(&stamp.path, &self.context)
-        };
-        let kind = kind.unwrap_or_else(Kind::Missing);
-        let page = match &kind {
-            Kind::Pdf(path) => self.find_page(i, &path.clone()),
-            _ => None,
-        };
-        Content {
-            stamp: Some(stamp),
-            kind,
-            page,
-        }
-    }
-    /// Finds the page of a card in the PDF as it is now.
-    fn find_page(&mut self, i: usize, path: &Path) -> Option<i32> {
-        let contents = &self.docs.get(path)?.contents;
-        let card = &mut self.layout.cards[i];
-        if card.at.is_none() {
-            // An older version saved this card with the number alone.
-            let scrolled = ((card.scroll + self.layout.height / 2.) / SCROLLED_PAGE) as usize;
-            let last = contents.pages.len() - 1;
-            let page = card.page.map_or(scrolled.min(last), |page| page as usize);
-            let notes = self.docs[path].notes.as_ref();
-            if page > last || notes.is_ok_and(|n| !n.is_certain(page)) {
-                return None;
+            let Some(stamp) = look(&self.place, &file.source, file.stamp.as_ref()) else {
+                continue;
+            };
+            self.dirty = true;
+            match &stamp {
+                Some(stamp) if ext(&stamp.path) == "pdf" => pdfs.push((card.id, stamp.clone())),
+                Some(stamp) => {
+                    let kind = read(&stamp.path, &self.context);
+                    file.kind = kind.unwrap_or_else(Kind::Missing);
+                }
+                None => file.kind = Kind::default(),
             }
-            self.set_page(i, path, page as i32);
-            return Some(page as i32);
+            file.stamp = stamp;
         }
-        let page = PageRef {
-            at: card.at.clone()?,
-            page: card.page.unwrap_or(0) as usize,
-            near: card.near.clone(),
+        pdfs.retain(|(id, stamp)| {
+            let error = self.open_pdf(stamp).err();
+            let i = self.index(*id).unwrap();
+            if let (Some(error), Item::File(file)) = (error, &mut self.layout.cards[i].item) {
+                file.kind = Kind::Missing(error);
+            }
+            error.is_none()
+        });
+        // The pages that lie alone come first. The rest of the PDF is what they leave over.
+        for (id, _) in &pdfs {
+            let card = self.index(*id).map(|i| &mut self.layout.cards[i]);
+            if let Some(Card { item, .. }) = card {
+                if let Item::File(File { source, old, .. }) = item {
+                    if old.single {
+                        let page = PageRef {
+                            at: old.at.clone().unwrap_or_default(),
+                            page: old.page.unwrap_or(0),
+                            near: old.near.clone(),
+                        };
+                        let source = Rc::new(source.clone());
+                        let sheets = vec![Sheet { source, page }];
+                        *item = Item::Stack(Stack::new(sheets, 0).unwrap());
+                    }
+                }
+            }
+        }
+        self.read_pdfs();
+        if !pdfs.is_empty() {
+            self.keep_each_page_once();
+        }
+        for (id, stamp) in pdfs {
+            let Some(i) = self.index(id) else { continue };
+            let Item::File(file) = &self.layout.cards[i].item else {
+                continue;
+            };
+            let contents = &self.docs[&stamp.path].contents;
+            let source = Rc::new(file.source.clone());
+            let front = self.old_page(file, contents);
+            let free = self.free_pages(&stamp.path);
+            let top = free.partition_point(|page| *page < front);
+            let sheets = free.into_iter().map(|page| Sheet {
+                source: source.clone(),
+                page: contents.refer(page),
+            });
+            match Stack::new(sheets.collect(), top) {
+                Some(stack) => self.layout.cards[i].item = Item::Stack(stack),
+                None => drop(self.layout.cards.remove(i)),
+            }
+            let (stamp, error) = (Some(stamp), None);
+            self.links.insert(source, Link { stamp, error });
+        }
+    }
+    /// The page that an older version showed.
+    fn old_page(&self, file: &File, now: &Contents) -> usize {
+        let OldPdf { page, at, near, .. } = &file.old;
+        let find = |at: &String| {
+            let reference = PageRef {
+                at: at.clone(),
+                page: page.unwrap_or(0),
+                near: near.clone(),
+            };
+            now.find(&reference, &self.state(at)?)
         };
-        self.shelf.find(&page, contents).map(|page| page as i32)
+        let scrolled = ((file.scroll + self.layout.height / 2.) / SCROLLED_PAGE) as usize;
+        let page = at.as_ref().and_then(find).or(*page).unwrap_or(scrolled);
+        page.min(now.pages.len() - 1)
     }
-    /// Points a card to a page of the PDF as it is now.
-    fn set_page(&mut self, i: usize, path: &Path, page: i32) {
-        let PageRef { at, near, .. } = self.docs[path].contents.refer(page as usize);
-        let card = &mut self.layout.cards[i];
-        (card.page, card.at, card.near) = (Some(page), Some(at), near);
-        self.touch();
+    /// The pages of a PDF that are not on the desk.
+    fn free_pages(&self, path: &Path) -> Vec<usize> {
+        let stacks = self.stacks().flat_map(|(_, s)| s.sheets());
+        let used: HashSet<_> = stacks
+            .filter(|s| self.pdf(&s.source).is_some_and(|(p, _)| p == path))
+            .filter_map(|s| self.page_of(s))
+            .collect();
+        let all = 0..self.docs[path].contents.pages.len();
+        all.filter(|page| !used.contains(page)).collect()
     }
-    fn open_pdf(&mut self, stamp: &Stamp) -> Result<Kind, &'static str> {
+    /// In older versions, a page could lie on the desk several times.
+    fn keep_each_page_once(&mut self) {
+        let mut seen = HashSet::new();
+        for card in std::mem::take(&mut self.layout.cards) {
+            let item = match card.item {
+                Item::Stack(stack) => stack
+                    .retain(|sheet| {
+                        let path = self.pdf(&sheet.source).map(|(path, _)| path.clone());
+                        let page = path.zip(self.page_of(sheet));
+                        page.is_none_or(|page| seen.insert(page))
+                    })
+                    .map(Item::Stack),
+                file => Some(file),
+            };
+            if let Some(item) = item {
+                self.layout.cards.push(Card { item, ..card });
+            }
+        }
+    }
+    /// Opens the PDFs of the stacks and brings the pages to their current state.
+    fn read_pdfs(&mut self) {
+        let mut sources: Vec<Rc<Source>> = vec![];
+        for (_, stack) in self.stacks() {
+            for sheet in stack.sheets() {
+                if sources.last() != Some(&sheet.source) && !sources.contains(&sheet.source) {
+                    sources.push(sheet.source.clone());
+                }
+            }
+        }
+        // The history can bring these back.
+        let others = self.links.keys().filter(|s| !sources.contains(s));
+        let others: Vec<_> = others.cloned().collect();
+        sources.extend(others);
+        let mut changed = vec![];
+        for source in sources {
+            let link = self.links.get(&source);
+            let known = link.and_then(|l| l.stamp.as_ref());
+            let stamp = match look(&self.place, &source, known) {
+                Some(stamp) => stamp,
+                None if link.is_none() => None,
+                None => continue,
+            };
+            let error = match &stamp {
+                Some(stamp) => self.open_pdf(stamp).err(),
+                None => Some(GONE),
+            };
+            if let (Some(stamp), None) = (&stamp, error) {
+                if !changed.contains(&stamp.path) {
+                    changed.push(stamp.path.clone());
+                }
+            }
+            self.links.insert(source, Link { stamp, error });
+            self.dirty = true;
+        }
+        for path in changed {
+            self.renew(&path);
+        }
+    }
+    /// Brings the pages of a PDF to its current state, on the desk and in the history.
+    fn renew(&mut self, path: &Path) {
+        let leads_here = |link: &Link| link.stamp.as_ref().is_some_and(|s| s.path == path);
+        let links = self.links.iter().filter(|(_, link)| leads_here(link));
+        let sources: Vec<_> = links.map(|(source, _)| source.clone()).collect();
+        let of = |source: &Source| sources.iter().any(|s| **s == *source);
+
+        // Most pages count in the same state. Only a page that was gone can have an older one.
+        let sheets = self.all_stacks().flat_map(|s| s.sheets());
+        let pages: HashSet<_> = sheets
+            .filter(|s| of(&s.source))
+            .map(|s| s.page.clone())
+            .collect();
+        let mut states = HashMap::<&String, (usize, HashMap<usize, Vec<String>>)>::new();
+        for PageRef { at, page, near } in &pages {
+            let (count, marked) = states.entry(at).or_default();
+            *count += 1;
+            if !near.is_empty() {
+                marked.insert(*page, near.clone());
+            }
+        }
+        let most = states.iter().max_by_key(|(at, (count, _))| (*count, *at));
+        let Some((main, (_, near))) = most else {
+            return;
+        };
+        let now = self.docs[path].contents.clone();
+        let count = now.pages.len();
+        let then = self.state(main);
+        let to = match &then {
+            Some(then) => now.follow(then, near),
+            None => (0..count).map(Some).collect(),
+        };
+        let mut new: HashSet<usize> = (0..count).collect();
+        for page in to.iter().flatten() {
+            new.remove(page);
+        }
+        let mut back = HashMap::new();
+        for page in pages.iter().filter(|page| page.at != **main) {
+            let found = self.state(&page.at).and_then(|then| now.find(page, &then));
+            if let Some(found) = found.filter(|page| new.remove(page)) {
+                back.insert(page, found);
+            }
+        }
+        let mut new: Vec<_> = new.into_iter().filter(|_| then.is_some()).collect();
+        new.sort();
+        let change = Change {
+            at: &now.layout,
+            pages: (0..count).map(|page| now.refer(page)).collect(),
+            to: Box::new(|page| match page.at == **main {
+                true => to.get(page.page).copied().flatten(),
+                false => back.get(page).copied(),
+            }),
+            new,
+        };
+        for stack in self.all_stacks() {
+            stack.renew(of, &change);
+        }
+        self.selected = None;
+        self.turning = None;
+        self.dirty = true;
+    }
+    /// The pages of a PDF in one of its states.
+    fn state(&self, at: &str) -> Option<contents::Pages> {
+        let known = self.states.get(at).cloned();
+        known.or_else(|| self.shelf.layout(at))
+    }
+    fn open_pdf(&mut self, stamp: &Stamp) -> Result<(), &'static str> {
         let path = &stamp.path;
         if self.docs.get(path).is_none_or(|d| d.stamp != *stamp) {
-            let failed = |_| "PDFを開けませんでした";
-            let source = export::Source::new(path).map_err(|_| "PDFを開けませんでした")?;
-            let mut pages = Pages::new(Renderer::open(path).map_err(failed)?);
-            let contents = Contents::read(path).map_err(failed)?;
+            let source = export::Source::new(path).map_err(|_| BROKEN)?;
+            let mut pages = Pages::new(Renderer::open(path).map_err(|_| BROKEN)?);
+            let contents = Contents::read(path).map_err(|_| BROKEN)?;
+            if contents.pages.is_empty() {
+                return Err(BROKEN);
+            }
+            let state = (contents.layout.clone(), contents.pages.clone());
+            self.states.extend([state]);
             let old = self.docs.remove(path).and_then(|d| d.notes.ok());
             let notes = self.open_notes(path, &contents, old);
             if let Ok(notes) = &notes {
@@ -474,7 +712,7 @@ impl Desk {
             };
             self.docs.insert(path.clone(), doc);
         }
-        Ok(Kind::Pdf(path.clone()))
+        Ok(())
     }
     /// Opens the notebook of a PDF. `old` is the one that was open before the PDF changed.
     fn open_notes(
@@ -532,17 +770,7 @@ impl Desk {
         if self.busy() {
             return;
         }
-        for i in 0..self.contents.len() {
-            let known = self.contents[i].stamp.clone();
-            let same = match &known {
-                Some(s) => Stamp::new(s.path.clone()) == known,
-                None => self.layout.cards[i].source.resolve(&self.place).is_none(),
-            };
-            if !same {
-                self.contents[i] = self.load(i);
-                self.dirty = true;
-            }
-        }
+        self.read_files();
         let paths: Vec<_> = self.docs.keys().cloned().collect();
         for path in paths {
             let doc = self.docs.get_mut(&path).unwrap();
@@ -558,26 +786,58 @@ impl Desk {
             }
             self.show_hidden();
         }
-        for i in 0..self.contents.len() {
-            if let (Kind::Pdf(path), None) = (&self.contents[i].kind, self.contents[i].page) {
-                self.contents[i].page = self.find_page(i, &path.clone());
-                self.dirty |= self.contents[i].page.is_some();
-            }
-        }
     }
 
     // --- Cards ---
 
-    fn insert(&mut self, i: usize, card: Card) {
-        self.layout.cards.insert(i, card);
-        let content = self.load(i);
-        self.contents.insert(i, content);
+    /// A number for a new card.
+    fn number(&mut self) -> u64 {
+        self.cards += 1;
+        self.cards
     }
-    fn take(&mut self, i: usize) -> Card {
-        self.preview = None;
+    fn index(&self, id: u64) -> Option<usize> {
+        self.layout.cards.iter().position(|c| c.id == id)
+    }
+    fn file(&self, i: usize) -> Option<&File> {
+        match &self.layout.cards[i].item {
+            Item::File(file) => Some(file),
+            Item::Stack(_) => None,
+        }
+    }
+    fn stack(&self, i: usize) -> Option<&Stack> {
+        match &self.layout.cards[i].item {
+            Item::Stack(stack) => Some(stack),
+            Item::File(_) => None,
+        }
+    }
+    fn stack_mut(&mut self, i: usize) -> Option<&mut Stack> {
+        match &mut self.layout.cards[i].item {
+            Item::Stack(stack) => Some(stack),
+            Item::File(_) => None,
+        }
+    }
+    fn stacks(&self) -> impl Iterator<Item = (usize, &Stack)> {
+        (0..self.layout.cards.len()).filter_map(|i| Some((i, self.stack(i)?)))
+    }
+    /// The stacks on the desk and in the history.
+    fn all_stacks(&mut self) -> impl Iterator<Item = &mut Stack> {
+        let past = self.undo.iter_mut().chain(&mut self.redo);
+        let past = past.filter_map(|edit| match edit {
+            Edit::Swap { gone, new } => Some(gone.iter_mut().chain(new)),
+            _ => None,
+        });
+        let cards = self.layout.cards.iter_mut().chain(past.flatten());
+        cards.filter_map(|card| match &mut card.item {
+            Item::Stack(stack) => Some(stack),
+            Item::File(_) => None,
+        })
+    }
+    /// Brings a card to the top, so that nothing hides it.
+    fn raise(&mut self, i: usize) {
+        let card = self.layout.cards.remove(i);
+        self.layout.cards.push(card);
         self.selected = None;
-        self.contents.remove(i);
-        self.layout.cards.remove(i)
+        self.touch();
     }
     pub fn add(&mut self, path: PathBuf, at: Option<(f64, f64)>) {
         let source = match Source::new(&self.place, &path) {
@@ -587,12 +847,12 @@ impl Desk {
         self.say("");
         // A Library file can be on the desk with either base.
         let path = source.resolve(&self.place);
-        let same = |c: &Card| !c.single && c.source.resolve(&self.place) == path;
-        if let Some(i) = self.layout.cards.iter().position(same) {
-            let r = self.rect(i);
-            (self.layout.cx, self.layout.cy) = (r.x + r.w / 2., r.y + r.h / 2.);
-            self.touch();
-            return;
+        let same = |i: &usize| {
+            let file = self.file(*i);
+            file.is_some_and(|f| f.source.resolve(&self.place) == path)
+        };
+        if let Some(i) = (0..self.layout.cards.len()).find(same) {
+            return self.show(i);
         }
         let (x, y) = match at {
             Some((x, y)) => {
@@ -600,118 +860,204 @@ impl Desk {
                 (x - WIDTH / 2., y)
             }
             None => {
-                let ends = (0..self.contents.len()).map(|i| self.extent(i).right() + GAP);
+                let cards = 0..self.layout.cards.len();
+                let ends = cards.map(|i| self.extent(i).right() + GAP);
                 (ends.fold(0., f64::max), 0.)
             }
         };
-        let card = Card {
+        let id = self.number();
+        let item = Item::File(File {
             source,
-            x,
-            y,
             scroll: 0.,
-            page: None,
-            at: None,
-            near: vec![],
-            single: false,
+            old: OldPdf::default(),
             ink: vec![],
+            stamp: None,
+            kind: Kind::default(),
+        });
+        self.layout.cards.push(Card { id, item, x, y });
+        self.read_files();
+        let Some(i) = self.index(id) else {
+            // Every page of the PDF is on the desk already.
+            let of = |s: &&Sheet| self.pdf(&s.source).map(|(path, _)| path) == path.as_ref();
+            let count = |(_, stack): &(usize, &Stack)| stack.sheets().iter().filter(of).count();
+            if let Some((i, _)) = self.stacks().max_by_key(count) {
+                self.show(i);
+            }
+            return;
         };
-        let i = self.contents.len();
-        self.insert(i, card);
-        self.open_at(i, 0);
-        self.record(Edit::Add(self.layout.cards[i].clone()));
+        let new = vec![self.layout.cards[i].clone()];
+        self.record(Edit::Swap { gone: vec![], new });
         if at.is_none() {
             self.fit()
         }
     }
+    /// Brings a card to the middle of the window.
+    fn show(&mut self, i: usize) {
+        let r = self.rect(i);
+        (self.layout.cx, self.layout.cy) = (r.x + r.w / 2., r.y + r.h / 2.);
+        self.touch();
+    }
     /// How wide a newly added card is, with the space after it.
     pub fn last_width(&self) -> f64 {
-        let last = self.contents.len().checked_sub(1);
+        let last = self.layout.cards.len().checked_sub(1);
         last.map_or(0., |i| (self.extent(i).w + GAP) * self.layout.zoom)
     }
+    /// The PDF at a source, if it can be read.
+    fn pdf(&self, source: &Source) -> Option<(&PathBuf, &Doc)> {
+        let link = self.links.get(source).filter(|l| l.error.is_none())?;
+        self.docs.get_key_value(&link.stamp.as_ref()?.path)
+    }
+    /// The page of a sheet. None if the PDF cannot be read or does not have the page any more.
+    fn page_of(&self, sheet: &Sheet) -> Option<usize> {
+        let (_, doc) = self.pdf(&sheet.source)?;
+        (sheet.page.at == doc.contents.layout).then_some(sheet.page.page)
+    }
+    /// The PDF of the front page of a stack.
     fn doc(&self, i: usize) -> Option<(&PathBuf, &Doc)> {
-        match &self.contents[i].kind {
-            Kind::Pdf(path) => self.docs.get_key_value(path),
-            _ => None,
+        self.pdf(&self.stack(i)?.front().source)
+    }
+    /// The front page of a stack.
+    fn page(&self, i: usize) -> Option<i32> {
+        let page = self.page_of(self.stack(i)?.front())?;
+        Some(page as i32)
+    }
+
+    // --- Turning pages ---
+
+    /// Brings a sheet to the front of its stack. `by` is the way that the stack turns.
+    fn turn_to(&mut self, i: usize, place: usize, by: i32) {
+        let from = self.shift(i) + by.signum() as f64;
+        let id = self.layout.cards[i].id;
+        let Some(stack) = self.stack_mut(i) else {
+            return;
+        };
+        if stack.top() != place {
+            stack.turn_to(place);
+            self.turning = Some(Turning {
+                card: id,
+                from: from.clamp(-1., 1.),
+                started: Instant::now(),
+            });
+            self.selected = None;
+            self.touch();
         }
     }
-    fn pages(&self, i: usize) -> i32 {
-        self.doc(i).map_or(0, |(_, d)| d.pages.pdf.pages)
+    /// How deep the front sheet of a stack still is while the stack turns.
+    fn shift(&self, i: usize) -> f64 {
+        let turning = self.turning.as_ref();
+        let Some(t) = turning.filter(|t| t.card == self.layout.cards[i].id) else {
+            return 0.;
+        };
+        let left = 1. - (t.started.elapsed().as_secs_f64() / TURN).min(1.);
+        t.from * left.powi(3)
     }
-    fn page(&self, i: usize) -> i32 {
-        let saved = self.layout.cards[i].page.unwrap_or(0);
-        let last = (self.pages(i) - 1).max(0);
-        self.contents[i].page.unwrap_or(saved.clamp(0, last))
+    /// The nearest page before or after the front page that is on the desk: its card and its
+    /// place there. The order is the one of the PDF, also when its pages lie apart.
+    fn neighbour(&self, i: usize, by: i32) -> Option<(usize, usize)> {
+        let front = self.stack(i)?.front();
+        let (path, here) = (self.pdf(&front.source)?.0, front.page.page);
+        // Every frame asks this for all pages on the desk, so each source is looked up only once.
+        let same = |s: &&Rc<Source>| self.pdf(s).is_some_and(|(p, _)| p == path);
+        let sources: Vec<_> = self.links.keys().filter(same).collect();
+        let mut best: Option<(usize, (usize, usize))> = None;
+        for (i, stack) in self.stacks() {
+            for (place, sheet) in stack.sheets().iter().enumerate() {
+                let page = sheet.page.page;
+                let nearer = match by > 0 {
+                    true => page > here && best.is_none_or(|(b, _)| page < b),
+                    false => page < here && best.is_none_or(|(b, _)| page > b),
+                };
+                if nearer && sources.contains(&&sheet.source) && self.page_of(sheet).is_some() {
+                    best = Some((page, (i, place)));
+                    if page.abs_diff(here) == 1 {
+                        return Some((i, place));
+                    }
+                }
+            }
+        }
+        best.map(|(_, found)| found)
     }
-    /// Whether a PDF does not have the page of this card any more, or not for certain.
-    fn is_lost(&self, i: usize) -> bool {
-        self.doc(i).is_some() && self.contents[i].page.is_none()
-    }
-    fn turn_to(&mut self, i: usize, page: i32) {
-        let page = page.clamp(0, (self.pages(i) - 1).max(0));
-        if page != self.page(i) || self.is_lost(i) {
-            self.open_at(i, page);
+    /// Shows the page before or after the front page, wherever it lies.
+    fn step(&mut self, i: usize, by: i32) {
+        let Some((to, place)) = self.neighbour(i, by) else {
+            return;
+        };
+        self.turn_to(to, place, by);
+        if to != i {
+            // The page comes to where the other one was, so the button stays under the pointer.
+            let (a, b, mut v) = (self.rect(i), self.rect(to), self.view());
+            v.x += (a.x - b.x) * v.z;
+            v.y += (a.y - b.y) * v.z;
+            self.raise(to);
+            self.animate(v, 0.25);
         }
     }
-    fn open_at(&mut self, i: usize, page: i32) {
-        let Some((path, _)) = self.doc(i) else { return };
-        self.set_page(i, &path.clone(), page);
-        self.contents[i].page = Some(page);
-        self.selected = None;
-    }
-    /// Turns the preview, or the page in the middle of the window.
+    /// Shows the page before or after the one in the middle of the window.
     pub fn turn(&mut self, by: i32) {
         if self.busy() {
             return;
         }
-        if let Some(Preview { card, page }) = self.preview {
-            let page = (page + by).clamp(0, self.pages(card) - 1);
-            self.preview = Some(Preview { card, page });
-            self.dirty = true;
-        } else if let Hit::Body(i) = self.hit(self.size.0 / 2., self.size.1 / 2.) {
-            self.turn_to(i, self.page(i) + by);
+        // The page that is still on its way to the middle counts.
+        if let Some(anim) = self.anim.take() {
+            self.set_view(anim.target);
+        }
+        if let Hit::Body(i) = self.hit(self.size.0 / 2., self.size.1 / 2.) {
+            self.step(i, by);
         }
     }
-    pub fn previewing(&self) -> bool {
-        self.preview.is_some()
-    }
-    /// Puts the preview back. Returns false if there is none.
-    pub fn dismiss(&mut self) -> bool {
-        self.dirty |= self.preview.is_some();
-        self.preview.take().is_some()
+    /// Stops the camera. A press on something that is still on its way there reaches it.
+    fn land(&mut self, x: f64, y: f64) {
+        let Some(anim) = self.anim.take() else { return };
+        let now = self.view();
+        self.set_view(anim.target);
+        if !matches!(self.hit(x, y), Hit::Button(..)) {
+            self.set_view(now);
+        }
     }
 
     // --- Geometry ---
 
     fn rect(&self, i: usize) -> Rect {
         let c = &self.layout.cards[i];
-        let (w, h) = match &self.contents[i].kind {
-            Kind::Pdf(_) => (WIDTH, PAGE),
-            Kind::Image(image) => image_size(image.width(), image.height()),
-            _ => (WIDTH, self.layout.height),
+        let (w, h) = match &c.item {
+            Item::Stack(_) => (WIDTH, PAGE),
+            Item::File(file) => match &file.kind {
+                Kind::Image(image) => image_size(image.width(), image.height()),
+                _ => (WIDTH, self.layout.height),
+            },
         };
         Rect::new(c.x, c.y, w, h)
     }
     /// The number of sheets behind the front page.
     fn sheets(&self, i: usize) -> i32 {
-        let single = self.layout.cards[i].single;
-        if single {
-            0
-        } else {
-            (self.pages(i) - 1).clamp(0, SHEETS)
-        }
+        let sheets = self.stack(i).map_or(1, |s| s.sheets().len());
+        (sheets as i32 - 1).min(SHEETS)
+    }
+    /// The places of the sheets in sight and how deep they lie, the deepest first. While the
+    /// stack turns, one sheet leaves in front, and one comes in at the back.
+    fn layers(&self, i: usize) -> Vec<(usize, f64)> {
+        let Some(stack) = self.stack(i) else {
+            return vec![];
+        };
+        let (n, shift) = (self.sheets(i), self.shift(i));
+        let sheets = (-1..=n + 1).rev();
+        let sheets = sheets.map(|k| (stack.below(k), k as f64 + shift));
+        let seen = |(_, depth): &(usize, f64)| -1. < *depth && *depth < n as f64 + 1.;
+        sheets.filter(seen).collect()
     }
     fn extent(&self, i: usize) -> Rect {
         let (r, n) = (self.rect(i), self.sheets(i) as f64);
         Rect::new(r.x, r.y, r.w + n * SHEET.0, r.h + n * SHEET.1)
     }
     fn scroll_limit(&self, i: usize) -> f64 {
-        match &self.contents[i].kind {
-            Kind::Text(t) => (t.pixel_size().1 as f64 + 70. - self.layout.height).max(0.),
+        match self.file(i).map(|f| &f.kind) {
+            Some(Kind::Text(t)) => (t.pixel_size().1 as f64 + 70. - self.layout.height).max(0.),
             _ => 0.,
         }
     }
     fn scrolled(&self, i: usize) -> f64 {
-        self.layout.cards[i].scroll.min(self.scroll_limit(i))
+        let scroll = self.file(i).map_or(0., |f| f.scroll);
+        scroll.min(self.scroll_limit(i))
     }
     pub fn view(&self) -> View {
         let l = &self.layout;
@@ -731,7 +1077,7 @@ impl Desk {
         let v = self.view();
         let Some(i) = card else { return v };
         let r = v.screen(self.rect(i));
-        match self.doc(i) {
+        match self.stack(i) {
             Some(_) => page_frame(r),
             None => View {
                 x: r.x,
@@ -783,34 +1129,33 @@ impl Desk {
         (n > 0.).then(|| [end(0.), end(n)])
     }
     fn slide(&mut self, i: usize, x: f64, y: f64) {
-        let Some([a, b]) = self.slider(i) else { return };
-        let page = (along(a, b, x, y) * (self.pages(i) - 1) as f64).round() as i32;
-        self.preview = Some(Preview { card: i, page });
-        self.dirty = true;
+        let (Some([a, b]), Some(stack)) = (self.slider(i), self.stack(i)) else {
+            return;
+        };
+        let place = along(a, b, x, y) * (stack.sheets().len() - 1) as f64;
+        let place = place.round() as usize;
+        let by = place as i32 - stack.top() as i32;
+        self.turn_to(i, place, by);
+        self.use_slider(Some(i));
     }
-    /// The lifted page is beside its stack, large enough to read and inside the window.
-    fn preview_area(&self, p: Preview) -> Rect {
-        let (vw, vh) = self.size;
-        let r = self.view().screen(self.rect(p.card));
-        let z = (r.w / WIDTH).max(0.45);
-        let z = z.min(vw * 0.6 / WIDTH).min((vh - 150.) / PAGE).max(0.05);
-        let (w, h) = (WIDTH * z, PAGE * z);
-        Rect::new(
-            (r.right() + 14.).min(vw - w - 16.).max(16.),
-            (r.y - 36.).min(vh - h - 110.).max(16.),
-            w,
-            h,
-        )
+    fn use_slider(&mut self, i: Option<usize>) {
+        let slider = i.map(|i| self.layout.cards[i].id);
+        self.dirty |= self.slider != slider;
+        self.slider = slider;
+    }
+    /// The pointer is here without a press.
+    pub fn hover(&mut self, x: f64, y: f64) {
+        if !self.busy() {
+            let slider = match self.hit(x, y) {
+                Hit::Slider(i) => Some(i),
+                _ => None,
+            };
+            self.use_slider(slider);
+        }
     }
     pub fn hit(&self, x: f64, y: f64) -> Hit {
-        if self
-            .preview
-            .is_some_and(|p| self.preview_area(p).contains(x, y))
-        {
-            return Hit::Preview;
-        }
         let v = self.view();
-        for i in (0..self.contents.len()).rev() {
+        for i in (0..self.layout.cards.len()).rev() {
             let (strip, buttons) = self.strip(i);
             if let Some((action, _)) = buttons.iter().find(|(_, r)| r.contains(x, y)) {
                 return Hit::Button(i, *action);
@@ -833,15 +1178,17 @@ impl Desk {
     }
     pub fn hint(&self, x: f64, y: f64) -> Option<String> {
         Some(match self.hit(x, y) {
-            Hit::Preview => "ドラッグして机に置く。クリックで束の表に出す".into(),
-            Hit::Slider(_) => "ドラッグしてページを探す".into(),
-            Hit::Button(_, Action::Previous) => "前のページ（PageUp）".into(),
-            Hit::Button(_, Action::Next) => "次のページ（PageDown）".into(),
+            Hit::Slider(_) => "ホイールかドラッグでスタックをめくる".into(),
+            Hit::Button(_, Action::Previous) => "前のページへ移る（PageUp）".into(),
+            Hit::Button(_, Action::Next) => "次のページへ移る（PageDown）".into(),
             Hit::Button(_, Action::Export) => "PDFを書き出す".into(),
             Hit::Button(_, Action::Close) => "机から外す".into(),
             Hit::Title(i) => {
-                let stamp = self.contents[i].stamp.as_ref()?;
-                stamp.path.to_string_lossy().into_owned()
+                let stamp = match &self.layout.cards[i].item {
+                    Item::Stack(stack) => &self.links.get(&stack.front().source)?.stamp,
+                    Item::File(file) => &file.stamp,
+                };
+                stamp.as_ref()?.path.to_string_lossy().into_owned()
             }
             _ => return None,
         })
@@ -863,20 +1210,21 @@ impl Desk {
     }
     /// Everything on the desk.
     pub fn bounds(&self) -> Option<Rect> {
-        let cards = (0..self.contents.len()).map(|i| self.extent(i));
+        let cards = (0..self.layout.cards.len()).map(|i| self.extent(i));
         let ink = self.layout.ink.iter().map(|s| s.bounds());
         cards.chain(ink).reduce(Rect::union)
     }
     /// The cards for the minimap, and whether they have ink.
     pub fn overview(&self) -> impl Iterator<Item = (Rect, bool)> {
-        (0..self.contents.len()).map(|i| {
-            let inked = match self.doc(i) {
-                Some((_, d)) => {
-                    let page = self.contents[i].page;
+        (0..self.layout.cards.len()).map(|i| {
+            let inked = match (self.file(i), self.doc(i)) {
+                (Some(file), _) => !file.ink.is_empty(),
+                (None, Some((_, d))) => {
+                    let page = self.page(i);
                     let mut ink = d.notes.iter().flat_map(|n| n.strokes());
                     ink.any(|(p, _)| Some(p) == page)
                 }
-                None => !self.layout.cards[i].ink.is_empty(),
+                (None, None) => false,
             };
             (self.rect(i), inked)
         })
@@ -944,15 +1292,22 @@ impl Desk {
             return;
         }
         match self.hit(x, y) {
-            Hit::Preview | Hit::Slider(_) if self.preview.is_some() && !zoom => {
+            Hit::Slider(i) if !zoom => {
                 self.wheel += dy;
-                let pages = self.wheel.trunc();
-                self.wheel -= pages;
-                self.turn(pages as i32);
+                let by = self.wheel.trunc();
+                self.wheel -= by;
+                if let Some(stack) = self.stack(i) {
+                    let place = stack.below(by as i32);
+                    self.turn_to(i, place, by as i32);
+                }
+                self.use_slider(Some(i));
             }
             Hit::Body(i) if !zoom && self.scroll_limit(i) > 0. => {
                 let to = self.scrolled(i) + dy * 74. / self.layout.zoom;
-                self.layout.cards[i].scroll = to.clamp(0., self.scroll_limit(i));
+                let to = to.clamp(0., self.scroll_limit(i));
+                if let Item::File(file) = &mut self.layout.cards[i].item {
+                    file.scroll = to;
+                }
                 self.touch();
             }
             _ => {
@@ -969,8 +1324,9 @@ impl Desk {
     fn busy(&self) -> bool {
         !matches!(self.grab, Grab::None)
     }
-    pub fn panning(&self) -> bool {
-        matches!(self.grab, Grab::Pan { .. })
+    /// Whether the desk or a card moves with the pointer.
+    pub fn moving(&self) -> bool {
+        matches!(self.grab, Grab::Pan { .. } | Grab::Drag(_))
     }
     pub fn writing(&self) -> bool {
         matches!(self.grab, Grab::Write(_))
@@ -979,49 +1335,108 @@ impl Desk {
         if self.busy() {
             return;
         }
+        self.land(x, y);
         let at = (x, y);
         let hit = match tool {
             Tool::Pan => Hit::Desk,
             _ => self.hit(x, y),
         };
-        if tool != Tool::Pan && !matches!(hit, Hit::Preview | Hit::Slider(_)) {
-            self.dismiss();
-        }
-        self.anim = None;
+        let hold = |card, title| Grab::Hold {
+            card,
+            title,
+            at,
+            since: Instant::now(),
+        };
         self.grab = match hit {
-            Hit::Preview => match self.preview {
-                Some(page) => Grab::Pull {
-                    at,
-                    area: self.preview_area(page),
-                    page,
-                },
-                None => Grab::None,
-            },
             Hit::Slider(i) => {
                 self.slide(i, x, y);
                 Grab::Slide(i)
             }
-            Hit::Title(card) => Grab::Card {
-                card,
-                at,
-                from: (self.layout.cards[card].x, self.layout.cards[card].y),
-                new: false,
-            },
+            Hit::Title(i) => hold(i, true),
             Hit::Button(i, action) => Grab::Press(i, action),
-            Hit::Body(_) | Hit::Desk if matches!(tool, Tool::Pan | Tool::Hand) => Grab::Pan {
-                at,
-                from: (self.layout.cx, self.layout.cy),
-            },
+            Hit::Body(i) if tool == Tool::Hand => hold(i, false),
+            Hit::Desk if matches!(tool, Tool::Pan | Tool::Hand) => self.pan_from(at),
             Hit::Body(i) => self.start_writing(Some(i), at, tool),
             Hit::Desk => self.start_writing(None, at, tool),
         };
         self.write(x, y, pressure);
     }
+    fn pan_from(&self, at: (f64, f64)) -> Grab {
+        let from = (self.layout.cx, self.layout.cy);
+        Grab::Pan { at, from }
+    }
+    /// Starts to move the last card. `stack` is what it was taken off.
+    fn drag_from(&self, at: (f64, f64), stack: Option<Card>) -> Grab {
+        let card = self.layout.cards.last().unwrap();
+        Grab::Drag(Drag {
+            at,
+            from: (card.x, card.y),
+            stack,
+            away: false,
+            rest: (at, Instant::now()),
+            onto: None,
+        })
+    }
+    /// Takes the front page off a stack. The only page of a stack is the stack itself.
+    fn lift(&mut self, i: usize, at: (f64, f64)) {
+        let before = self.layout.cards[i].clone();
+        let page = self.stack_mut(i).and_then(Stack::lift);
+        let stack = match page {
+            Some(page) => {
+                let id = self.number();
+                let item = Item::Stack(page);
+                self.layout.cards.push(Card { id, item, ..before });
+                Some(before)
+            }
+            None => {
+                self.raise(i);
+                None
+            }
+        };
+        self.turning = None;
+        self.selected = None;
+        self.grab = self.drag_from(at, stack);
+        self.dirty = true;
+    }
+    /// The stack that the moving card lies on, if both can become one.
+    fn target(&self, drag: &Drag) -> Option<u64> {
+        let last = self.layout.cards.len() - 1;
+        self.stack(last)?;
+        let r = self.rect(last);
+        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        let mut stacks = (0..last).rev().filter(|&i| self.stack(i).is_some());
+        let i = stacks.find(|&i| self.rect(i).contains(x, y))?;
+        let id = self.layout.cards[i].id;
+        let own = drag.stack.as_ref().is_some_and(|s| s.id == id);
+        (drag.away || !own).then_some(id)
+    }
+    /// Does what a press or a drag does after it has rested.
+    fn rest(&mut self) {
+        match &self.grab {
+            &Grab::Hold {
+                card, at, since, ..
+            } if since.elapsed() >= HOLD => self.lift(card, at),
+            Grab::Drag(_) => self.aim(),
+            _ => {}
+        }
+    }
+    /// Offers to join two stacks as soon as the drag rests, until it leaves the lower one.
+    fn aim(&mut self) {
+        let Grab::Drag(drag) = &self.grab else { return };
+        let rests = drag.rest.1.elapsed() >= HOLD;
+        let target = self.target(drag);
+        let target = target.filter(|_| rests || drag.onto == target);
+        if let Grab::Drag(drag) = &mut self.grab {
+            self.dirty |= drag.onto != target;
+            drag.onto = target;
+        }
+    }
     fn start_writing(&mut self, card: Option<usize>, at: (f64, f64), tool: Tool) -> Grab {
-        if card.is_some_and(|i| self.is_lost(i)) {
+        // A page that is not there takes no ink.
+        if card.is_some_and(|i| self.stack(i).is_some() && self.page(i).is_none()) {
             return Grab::None;
         }
-        let doc = card.and_then(|i| Some((self.doc(i)?.1, self.page(i))));
+        let doc = card.and_then(|i| Some((self.doc(i)?.1, self.page(i)?)));
         if let Some((Err(e), _)) = doc.map(|(d, p)| (d.notes.as_ref(), p)) {
             let e = e.clone();
             self.say(&e);
@@ -1060,91 +1475,114 @@ impl Desk {
         }
     }
     pub fn drag(&mut self, x: f64, y: f64, pressure: Option<f64>) {
+        if let &Grab::Hold {
+            card, title, at, ..
+        } = &self.grab
+        {
+            if (x - at.0).hypot(y - at.1) < CLICK {
+                return;
+            }
+            self.grab = if title {
+                self.raise(card);
+                self.drag_from(at, None)
+            } else {
+                self.pan_from(at)
+            };
+        }
         let z = self.layout.zoom;
-        match &self.grab {
-            Grab::None | Grab::Press(..) => {}
+        match &mut self.grab {
+            Grab::None | Grab::Press(..) | Grab::Hold { .. } => {}
             Grab::Write(_) => self.write(x, y, pressure),
-            &Grab::Slide(i) => self.slide(i, x, y),
-            &Grab::Pan { at, from } => {
+            &mut Grab::Slide(i) => self.slide(i, x, y),
+            &mut Grab::Pan { at, from } => {
                 self.layout.cx = from.0 - (x - at.0) / z;
                 self.layout.cy = from.1 - (y - at.1) / z;
                 self.touch();
             }
-            &Grab::Card { card, at, from, .. } => {
-                let c = &mut self.layout.cards[card];
-                c.x = from.0 + (x - at.0) / z;
-                c.y = from.1 + (y - at.1) / z;
-                self.touch();
-            }
-            &Grab::Pull { at, area, page } => {
-                if (x - at.0).hypot(y - at.1) < CLICK {
-                    return;
+            Grab::Drag(drag) => {
+                let card = self.layout.cards.last_mut().unwrap();
+                card.x = drag.from.0 + (x - drag.at.0) / z;
+                card.y = drag.from.1 + (y - drag.at.1) / z;
+                if let Some(stack) = &drag.stack {
+                    let (dx, dy) = (card.x - stack.x, card.y - stack.y);
+                    drag.away |= dx.abs() > WIDTH / 2. || dy.abs() > PAGE / 2.;
                 }
-                // The page leaves the preview under the pointer, at the size of the desk.
-                let (wx, wy) = self.view().world(x, y);
-                let from = (
-                    wx - (at.0 - area.x) / area.w * WIDTH,
-                    wy - (at.1 - area.y) / area.h * PAGE,
-                );
-                let Some((_, doc)) = self.doc(page.card) else {
-                    return;
-                };
-                let PageRef { at, near, .. } = doc.contents.refer(page.page as usize);
-                let card = Card {
-                    x: from.0,
-                    y: from.1,
-                    page: Some(page.page),
-                    at: Some(at),
-                    near,
-                    single: true,
-                    ..self.layout.cards[page.card].clone()
-                };
-                let i = self.contents.len();
-                self.insert(i, card);
-                self.preview = None;
-                self.grab = Grab::Card {
-                    card: i,
-                    at: (x, y),
-                    from,
-                    new: true,
-                };
+                if (x - drag.rest.0.0).hypot(y - drag.rest.0.1) >= CLICK {
+                    drag.rest = ((x, y), Instant::now());
+                }
                 self.touch();
+                self.aim();
             }
         }
     }
     /// Ends a press. Returns the card whose PDF the user wants to export.
     pub fn release(&mut self, x: f64, y: f64) -> Option<usize> {
         match std::mem::replace(&mut self.grab, Grab::None) {
-            Grab::None | Grab::Pan { .. } | Grab::Slide(_) => {}
+            Grab::None | Grab::Hold { .. } | Grab::Pan { .. } | Grab::Slide(_) => {}
             Grab::Write(w) => self.finish(w),
-            Grab::Pull { page, .. } => {
-                self.preview = None;
-                self.dirty = true;
-                self.turn_to(page.card, page.page);
-            }
-            Grab::Card {
-                card, from, new, ..
-            } => {
-                let c = &self.layout.cards[card];
-                let to = (c.x, c.y);
-                if new {
-                    self.record(Edit::Add(c.clone()));
-                } else if from != to {
-                    self.record(Edit::Move(card, from, to));
-                }
-            }
+            Grab::Drag(drag) => self.drop(drag),
             Grab::Press(i, action) if self.hit(x, y) == Hit::Button(i, action) => match action {
-                Action::Previous => self.turn_to(i, self.page(i) - 1),
-                Action::Next => self.turn_to(i, self.page(i) + 1),
+                Action::Previous => self.step(i, -1),
+                Action::Next => self.step(i, 1),
                 Action::Export => return Some(i),
                 Action::Close => {
-                    let card = self.take(i);
-                    self.record(Edit::Remove(i, card));
+                    let gone = vec![self.layout.cards.remove(i)];
+                    self.record(Edit::Swap { gone, new: vec![] });
                 }
             },
             Grab::Press(..) => {}
         }
         None
+    }
+    /// Lets the last card go where it is.
+    fn drop(&mut self, drag: Drag) {
+        self.dirty = true;
+        let onto = drag.onto.and_then(|id| self.index(id));
+        let mut gone = vec![];
+        let mut new = vec![];
+        if let Some(stack) = drag.stack {
+            let i = self.index(stack.id).unwrap();
+            if !drag.away {
+                self.layout.cards.pop();
+                self.layout.cards[i] = stack;
+                return self.touch();
+            }
+            new.push(stack.id);
+            gone.push(stack);
+        }
+        let last = self.layout.cards.last().unwrap();
+        if let Some(i) = onto {
+            let mut card = self.layout.cards.pop().unwrap();
+            if gone.is_empty() {
+                (card.x, card.y) = drag.from;
+                gone.push(card.clone());
+            }
+            let target = &mut self.layout.cards[i];
+            if gone[0].id != target.id {
+                gone.push(target.clone());
+                new.push(target.id);
+            }
+            if let (Item::Stack(target), Item::Stack(stack)) = (&mut target.item, card.item) {
+                target.put(stack);
+            }
+        } else if gone.is_empty() {
+            let (id, to) = (last.id, (last.x, last.y));
+            if drag.from != to {
+                self.record(Edit::Move(id, drag.from, to));
+            }
+            return;
+        } else {
+            new.push(last.id);
+        }
+        let new = new.into_iter().filter_map(|id| self.index(id));
+        let new: Vec<_> = new.map(|i| self.layout.cards[i].clone()).collect();
+        if let ([Card { item: a, .. }], [Card { item: b, .. }]) = (&gone[..], &new[..]) {
+            if matches!((a, b), (Item::Stack(a), Item::Stack(b)) if a == b) {
+                // The page is back where it came from.
+                return self.touch();
+            }
+        }
+        self.record(Edit::Swap { gone, new });
     }
     fn finish(&mut self, w: Writing) {
         if w.stroke.points.is_empty() {
@@ -1152,28 +1590,30 @@ impl Desk {
         }
         let pdf = w
             .card
-            .and_then(|i| Some((self.doc(i)?.0.clone(), self.page(i))));
-        match pdf {
-            Some((path, page)) => {
-                if let Some(notes) = self.notes(&path) {
-                    notes.add(page, w.stroke);
-                    self.record(Edit::Pdf(path));
-                }
+            .and_then(|i| Some((self.doc(i)?.0.clone(), self.page(i)?)));
+        let card = w.card.map(|i| self.layout.cards[i].id);
+        if let Some((path, page)) = pdf {
+            if let Some(notes) = self.notes(&path) {
+                notes.add(page, w.stroke);
+                self.record(Edit::Pdf(path));
             }
-            None => {
-                self.ink(w.card).push(w.stroke.clone());
-                self.record(Edit::Ink(w.card, w.stroke));
-            }
+        } else if let Some(ink) = self.ink(card) {
+            ink.push(w.stroke.clone());
+            self.record(Edit::Ink(card, w.stroke));
         }
     }
     fn notes(&mut self, path: &Path) -> Option<&mut Notebook> {
         self.docs.get_mut(path)?.notes.as_mut().ok()
     }
-    /// The ink that the desk file holds.
-    fn ink(&mut self, card: Option<usize>) -> &mut Vec<Stroke> {
-        match card {
-            Some(i) => &mut self.layout.cards[i].ink,
-            None => &mut self.layout.ink,
+    /// The ink that the desk file holds, on a card or on the desk.
+    fn ink(&mut self, card: Option<u64>) -> Option<&mut Vec<Stroke>> {
+        let Some(id) = card else {
+            return Some(&mut self.layout.ink);
+        };
+        let card = self.layout.cards.iter_mut().find(|c| c.id == id)?;
+        match &mut card.item {
+            Item::File(file) => Some(&mut file.ink),
+            Item::Stack(_) => None,
         }
     }
 
@@ -1208,33 +1648,24 @@ impl Desk {
         if self.busy() {
             return;
         }
-        self.dismiss();
         if let Some(edit) = self.undo.pop() {
-            let edit = match edit {
+            match &edit {
                 Edit::Pdf(path) => {
-                    if let Some(notes) = self.notes(&path) {
+                    if let Some(notes) = self.notes(path) {
                         notes.undo();
                     }
-                    Edit::Pdf(path)
                 }
-                Edit::Ink(card, stroke) => {
-                    self.ink(card).pop();
-                    Edit::Ink(card, stroke)
+                Edit::Ink(card, _) => {
+                    self.ink(*card).map(Vec::pop);
                 }
                 Edit::Clear(card, strokes) => {
-                    *self.ink(card) = strokes.clone();
-                    Edit::Clear(card, strokes)
+                    if let Some(ink) = self.ink(*card) {
+                        *ink = strokes.clone();
+                    }
                 }
-                Edit::Add(_) => Edit::Add(self.take(self.contents.len() - 1)),
-                Edit::Remove(i, card) => {
-                    self.insert(i, card.clone());
-                    Edit::Remove(i, card)
-                }
-                Edit::Move(i, from, to) => {
-                    (self.layout.cards[i].x, self.layout.cards[i].y) = from;
-                    Edit::Move(i, from, to)
-                }
-            };
+                Edit::Swap { gone, new } => self.swap(new, gone),
+                Edit::Move(id, from, _) => self.place(*id, *from),
+            }
             self.redo.push(edit);
             self.settle();
         }
@@ -1243,35 +1674,45 @@ impl Desk {
         if self.busy() {
             return;
         }
-        self.dismiss();
         if let Some(edit) = self.redo.pop() {
-            let edit = match edit {
+            match &edit {
                 Edit::Pdf(path) => {
-                    if let Some(notes) = self.notes(&path) {
+                    if let Some(notes) = self.notes(path) {
                         notes.redo();
                     }
-                    Edit::Pdf(path)
                 }
                 Edit::Ink(card, stroke) => {
-                    self.ink(card).push(stroke.clone());
-                    Edit::Ink(card, stroke)
+                    if let Some(ink) = self.ink(*card) {
+                        ink.push(stroke.clone());
+                    }
                 }
-                Edit::Clear(card, strokes) => {
-                    self.ink(card).clear();
-                    Edit::Clear(card, strokes)
+                Edit::Clear(card, _) => {
+                    self.ink(*card).map(Vec::clear);
                 }
-                Edit::Add(card) => {
-                    self.insert(self.contents.len(), card.clone());
-                    Edit::Add(card)
-                }
-                Edit::Remove(i, _) => Edit::Remove(i, self.take(i)),
-                Edit::Move(i, from, to) => {
-                    (self.layout.cards[i].x, self.layout.cards[i].y) = to;
-                    Edit::Move(i, from, to)
-                }
-            };
+                Edit::Swap { gone, new } => self.swap(gone, new),
+                Edit::Move(id, _, to) => self.place(*id, *to),
+            }
             self.undo.push(edit);
             self.settle();
+        }
+    }
+    /// Puts cards in the place of others.
+    fn swap(&mut self, gone: &[Card], new: &[Card]) {
+        let has = |cards: &[Card], id| cards.iter().any(|c| c.id == id);
+        let cards = &mut self.layout.cards;
+        cards.retain(|c| !has(gone, c.id) || has(new, c.id));
+        for card in new {
+            match cards.iter_mut().find(|c| c.id == card.id) {
+                Some(old) => *old = card.clone(),
+                None => cards.push(card.clone()),
+            }
+        }
+        self.turning = None;
+        self.read_files();
+    }
+    fn place(&mut self, id: u64, (x, y): (f64, f64)) {
+        if let Some(i) = self.index(id) {
+            (self.layout.cards[i].x, self.layout.cards[i].y) = (x, y);
         }
     }
     /// What a right click at this point offers.
@@ -1282,15 +1723,13 @@ impl Desk {
             Hit::Desk => None,
             _ => return commands,
         };
-        let pdf = card.and_then(|i| Some((i, self.doc(i)?)));
-        if let Some((i, (path, doc))) = pdf {
+        let id = card.map(|i| self.layout.cards[i].id);
+        let pdf = card.and_then(|i| Some((i, self.doc(i)?, self.page(i)?)));
+        if let Some((i, (path, doc), page)) = pdf {
             let Ok(notes) = &doc.notes else {
                 return commands;
             };
-            let (page, frame) = (self.page(i), self.frame(card));
-            if self.is_lost(i) {
-                return commands;
-            }
+            let frame = self.frame(card);
             let (px, py) = frame.world(x, y);
             let id = doc.pages.annotation_at(page, px, py, frame.z);
             if let Some(id) = &id {
@@ -1327,12 +1766,12 @@ impl Desk {
                 ));
             }
             self.selected = id.map(|id| (i, id));
-        } else if !self.ink(card).is_empty() {
+        } else if self.ink(id).is_some_and(|ink| !ink.is_empty()) {
             let label = match card {
                 Some(_) => "この資料の手書きをすべて消す",
                 None => "机の手書きをすべて消す",
             };
-            commands.push((label.into(), Command::ClearInk(card)));
+            commands.push((label.into(), Command::ClearInk(id)));
         }
         commands
     }
@@ -1377,12 +1816,13 @@ impl Desk {
                 }
             }
             Command::ClearInk(card) => {
-                let strokes = std::mem::take(self.ink(card));
-                self.record(Edit::Clear(card, strokes));
+                if let Some(strokes) = self.ink(card).map(std::mem::take) {
+                    self.record(Edit::Clear(card, strokes));
+                }
             }
         }
     }
-    /// The PDF of a card with the strokes to write into a copy of it.
+    /// The PDF of the front page with the strokes to write into a copy of it.
     pub fn export(&self, i: usize) -> Option<(export::Source, Vec<(i32, Stroke)>)> {
         let (_, doc) = self.doc(i)?;
         let strokes = doc.notes.as_ref().ok()?.strokes();
@@ -1400,6 +1840,13 @@ impl Desk {
             self.set_view(v);
             if done {
                 self.anim = None;
+            }
+        }
+        self.rest();
+        if let Some(turning) = &self.turning {
+            self.dirty = true;
+            if turning.started.elapsed().as_secs_f64() >= TURN {
+                self.turning = None;
             }
         }
         let mut changed = self.dirty;
@@ -1426,36 +1873,59 @@ impl Desk {
         for doc in self.docs.values_mut() {
             doc.pages.begin();
         }
-        let shown: Vec<_> = (0..self.contents.len())
+        let shown: Vec<_> = (0..self.layout.cards.len())
             .filter(|&i| {
                 let around = v.screen(self.extent(i)).grow(2. * STRIP);
                 around.overlap(window).is_some()
             })
             .collect();
+        let (onto, moving) = match &self.grab {
+            Grab::Drag(drag) => (drag.onto, self.layout.cards.len().checked_sub(1)),
+            _ => (None, None),
+        };
         // The sheets lie below every front page, so a wide stack never covers its neighbour.
         for &i in &shown {
-            let r = self.rect(i);
-            for k in (1..=self.sheets(i)).rev() {
-                let k = k as f64;
-                let sheet = Rect::new(r.x + k * SHEET.0, r.y + k * SHEET.1, r.w, r.h);
-                sheet_of_paper(snap, v.screen(sheet), 0.93 - 0.012 * k as f32);
+            if moving != Some(i) {
+                self.draw_sheets(snap, i, true, scale);
             }
         }
         for &i in &shown {
-            let area = v.screen(self.rect(i));
-            sheet_of_paper(snap, area, 0.975);
-            let page = self.page(i);
-            match &self.contents[i].kind {
-                Kind::Pdf(_) if self.is_lost(i) => {
-                    let dark = gdk::RGBA::new(0.13, 0.16, 0.19, 1.);
-                    let error = "PDFが変わり、ここにあったページを特定できません";
-                    let layout = self.label(error, 13., area.w - 24.);
-                    text(snap, &layout, area.x + 12., area.y + 12., &dark);
-                }
-                Kind::Pdf(path) => {
-                    let path = path.clone();
-                    self.draw_page(snap, &path, page, area, scale);
-                }
+            if moving == Some(i) {
+                // The card is in the hand, a little above the desk.
+                snap.save();
+                snap.translate(&graphene::Point::new(-7., -9.));
+                snap.push_opacity(if onto.is_some() { 0.8 } else { 1. });
+                self.draw_sheets(snap, i, true, scale);
+                self.draw_card(snap, i, scale);
+                snap.pop();
+                snap.restore();
+            } else {
+                self.draw_card(snap, i, scale);
+            }
+        }
+        draw_ink(snap, self.layout.ink.iter(), v, window);
+        if let Some(i) = onto.and_then(|id| self.index(id)) {
+            let area = v.screen(self.rect(i)).grow(7.);
+            let outline = gsk::RoundedRect::from_rect(area.into(), 6.);
+            snap.append_border(&outline, &[5.; 4], &[ACCENT; 4]);
+            let hint = self.label("離すと1つのスタックになります", 15., 400.);
+            let (w, _) = hint.pixel_size();
+            let x = area.x + (area.w - w as f64) / 2.;
+            self.draw_pill(snap, &hint, x, area.bottom() - 40.);
+        }
+        for doc in self.docs.values_mut() {
+            doc.pages.end(self.dirty);
+        }
+        self.dirty = false;
+    }
+    /// Draws the front of a card: its page, its title strip and its slider.
+    fn draw_card(&mut self, snap: &gtk::Snapshot, i: usize, scale: i32) {
+        let window = Rect::new(0., 0., self.size.0, self.size.1);
+        self.draw_sheets(snap, i, false, scale);
+        if let Some(file) = self.file(i) {
+            let area = self.view().screen(self.rect(i));
+            sheet_of_paper(snap, area);
+            match &file.kind {
                 Kind::Image(image) => {
                     let filter = gsk::ScalingFilter::Trilinear;
                     snap.append_scaled_texture(image, filter, &area.into());
@@ -1467,57 +1937,98 @@ impl Desk {
                     snap.translate(&graphene::Point::new(f.x as f32, f.y as f32));
                     snap.scale(f.z as f32, f.z as f32);
                     snap.translate(&graphene::Point::new(35., 35.));
-                    snap.append_layout(layout, &gdk::RGBA::new(0.13, 0.16, 0.19, 1.));
+                    snap.append_layout(layout, &DARK);
                     snap.restore();
                     snap.pop();
                 }
-                Kind::Missing(error) => {
-                    let dark = gdk::RGBA::new(0.13, 0.16, 0.19, 1.);
-                    let layout = self.label(error, 13., area.w - 24.);
-                    text(snap, &layout, area.x + 12., area.y + 12., &dark);
-                }
+                Kind::Missing(error) => self.draw_error(snap, error, area),
             }
-            if !self.layout.cards[i].ink.is_empty() && self.doc(i).is_none() {
+            if !file.ink.is_empty() {
                 if let Some(clip) = area.overlap(window) {
-                    let ink = self.layout.cards[i].ink.iter();
-                    draw_ink(snap, ink, self.frame(Some(i)), clip);
+                    draw_ink(snap, file.ink.iter(), self.frame(Some(i)), clip);
                 }
             }
-            self.draw_strip(snap, i);
-            self.draw_slider(snap, i);
         }
-        draw_ink(snap, self.layout.ink.iter(), v, window);
-        if let Some(p) = self.preview {
-            let area = self.preview_area(p);
-            sheet_of_paper(snap, area, 0.975);
-            if let Some((path, doc)) = self.doc(p.card) {
-                let (path, pages) = (path.clone(), doc.pages.pdf.pages);
-                self.draw_page(snap, &path, p.page, area, scale);
-                let label = format!("{} / {pages} ページ", p.page + 1);
-                let label = self.label(&label, 15., 200.);
-                let (w, h) = label.pixel_size();
-                let y = area.bottom() + 10.;
-                let pill = Rect::new(area.right() - w as f64 - 20., y, w as f64 + 20., 28.);
-                let pill = gsk::RoundedRect::from_rect(pill.into(), 9.);
-                snap.push_rounded_clip(&pill);
-                snap.append_color(&gdk::RGBA::new(0.08, 0.09, 0.11, 0.9), pill.bounds());
-                snap.pop();
-                let x = area.right() - w as f64 - 10.;
-                text(snap, &label, x, y + (28. - h as f64) / 2., &TEXT);
-            }
-        }
-        for doc in self.docs.values_mut() {
-            doc.pages.end(self.dirty);
-        }
-        self.dirty = false;
+        self.draw_strip(snap, i);
+        self.draw_slider(snap, i);
     }
-    fn draw_page(&mut self, snap: &gtk::Snapshot, path: &Path, page: i32, area: Rect, scale: i32) {
+    /// Draws the pages of a stack, either the ones behind its front or the front.
+    fn draw_sheets(&mut self, snap: &gtk::Snapshot, i: usize, behind: bool, scale: i32) {
+        let (r, v, n) = (self.rect(i), self.view(), self.sheets(i) as f64);
+        let window = Rect::new(0., 0., self.size.0, self.size.1);
+        for (place, depth) in self.layers(i) {
+            if (depth >= 1.) != behind {
+                continue;
+            }
+            // The sheet that leaves in front goes further, or the next one would hide its way.
+            let step = if depth < 0. { 4. * depth } else { depth };
+            let (x, y) = (r.x + step * SHEET.0, r.y + step * SHEET.1);
+            let area = v.screen(Rect::new(x, y, r.w, r.h));
+            if area.grow(20.).overlap(window).is_none() {
+                continue;
+            }
+            let sheet = self.stack(i).unwrap().sheets()[place].clone();
+            let alpha = (1. + depth).min(n + 1. - depth).min(1.);
+            snap.push_opacity(alpha);
+            sheet_of_paper(snap, area);
+            let page = self.page_of(&sheet);
+            let path = self.pdf(&sheet.source).map(|(path, _)| path.clone());
+            match (path, page) {
+                (Some(path), Some(page)) => {
+                    let depth = depth.max(0.).round() as i32;
+                    self.draw_page(snap, &path, page as i32, area, depth, scale);
+                }
+                _ if behind => {}
+                (Some(_), None) => self.draw_error(snap, "このページはPDFからなくなりました", area),
+                (None, _) => {
+                    let error = self.links.get(&sheet.source).and_then(|l| l.error);
+                    self.draw_error(snap, error.unwrap_or(GONE), area);
+                }
+            }
+            if depth > 0. {
+                let shade = gdk::RGBA::new(0., 0., 0., 0.035 * depth as f32);
+                snap.append_color(&shade, &area.into());
+            }
+            snap.pop();
+        }
+    }
+    fn draw_error(&self, snap: &gtk::Snapshot, error: &str, area: Rect) {
+        let layout = self.label(error, 13., area.w - 24.);
+        text(snap, &layout, area.x + 12., area.y + 12., &DARK);
+    }
+    /// Draws a short note, inside the window.
+    fn draw_pill(&self, snap: &gtk::Snapshot, label: &pango::Layout, x: f64, y: f64) {
+        let (w, h) = label.pixel_size();
+        let (w, h) = (w as f64, h as f64);
+        let x = x.min(self.size.0 - w - 14.).max(14.);
+        let y = y.min(self.size.1 - 34.).max(6.);
+        let area = Rect::new(x - 10., y, w + 20., 28.);
+        let pill = gsk::RoundedRect::from_rect(area.into(), 9.);
+        snap.push_rounded_clip(&pill);
+        snap.append_color(&gdk::RGBA::new(0.08, 0.09, 0.11, 0.9), pill.bounds());
+        snap.pop();
+        text(snap, label, x, y + (28. - h) / 2., &TEXT);
+    }
+    /// `depth` counts the sheets in front of the page. A page that will soon be in front is
+    /// ready before it gets there. Of the others, only the edges are in sight.
+    fn draw_page(
+        &mut self,
+        snap: &gtk::Snapshot,
+        path: &Path,
+        page: i32,
+        area: Rect,
+        depth: i32,
+        scale: i32,
+    ) {
         let window = Rect::new(0., 0., self.size.0, self.size.1);
         let Some(doc) = self.docs.get_mut(path) else {
             return;
         };
         if area.overlap(window).is_some() {
-            doc.pages.draw(snap, page, area, self.size, scale);
+            doc.pages.draw(snap, page, area, self.size, depth, scale);
+        }
+        if depth > 1 {
+            return;
         }
         if let Ok(notes) = &doc.notes {
             let ink = notes.strokes().filter(|(p, _)| *p == page);
@@ -1537,9 +2048,7 @@ impl Desk {
             return;
         }
         let left = buttons.last().map_or(strip.right(), |(_, r)| r.x);
-        let (pages, page) = (self.pages(i), self.page(i));
-        let count = (pages > 0).then(|| format!("{} / {pages}", page + 1));
-        let count = count.map(|t| self.label(&t, 12., 90.));
+        let count = self.count(i).map(|t| self.label(&t, 12., 90.));
         let count_w = count.as_ref().map_or(0., |l| l.pixel_size().0 as f64 + 10.);
         let room = left - strip.x - 12.;
         let mut end = left - 6.;
@@ -1557,8 +2066,8 @@ impl Desk {
             let cr = snap.append_cairo(&clip.into());
             for (action, r) in buttons {
                 let (icon, on) = match action {
-                    Action::Previous => (IconKind::Previous, page > 0),
-                    Action::Next => (IconKind::Next, page + 1 < pages),
+                    Action::Previous => (IconKind::Previous, self.neighbour(i, -1).is_some()),
+                    Action::Next => (IconKind::Next, self.neighbour(i, 1).is_some()),
                     Action::Export => (IconKind::Export, true),
                     Action::Close => (IconKind::Close, true),
                 };
@@ -1566,17 +2075,19 @@ impl Desk {
             }
         }
     }
+    /// The number of the front page in its PDF.
+    fn count(&self, i: usize) -> Option<String> {
+        let pages = self.doc(i)?.1.pages.pdf.pages;
+        Some(format!("{} / {pages}", self.page(i)? + 1))
+    }
     fn draw_slider(&self, snap: &gtk::Snapshot, i: usize) {
         let Some([a, b]) = self.slider(i) else { return };
         let area = Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1).grow(REACH);
         let Some(area) = area.overlap(Rect::new(0., 0., self.size.0, self.size.1)) else {
             return;
         };
-        let page = match self.preview {
-            Some(p) if p.card == i => p.page,
-            _ => self.page(i),
-        };
-        let t = page as f64 / (self.pages(i) - 1) as f64;
+        let Some(stack) = self.stack(i) else { return };
+        let t = stack.top() as f64 / (stack.sheets().len() - 1) as f64;
         let c = snap.append_cairo(&area.into());
         let full = std::f64::consts::TAU;
         c.set_source_rgba(0.96, 0.965, 0.98, 0.75);
@@ -1588,19 +2099,39 @@ impl Desk {
             c.arc(x, y, 3.5, 0., full);
             let _ = c.fill();
         }
-        c.arc(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, 8., 0., full);
-        c.set_source_rgb(1., 0.48, 0.39);
+        let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        c.arc(x, y, 8., 0., full);
+        c.set_source_color(&ACCENT);
         let _ = c.fill();
+        drop(c);
+        let count = self
+            .count(i)
+            .filter(|_| self.slider == Some(self.layout.cards[i].id));
+        if let Some(count) = count {
+            let label = self.label(&count, 15., 200.);
+            let (w, _) = label.pixel_size();
+            self.draw_pill(snap, &label, x - w as f64 - 28., y + 6.);
+        }
     }
     fn title(&self, i: usize) -> String {
-        let relative = &self.layout.cards[i].source.relative;
-        match (&self.contents[i].kind, &self.contents[i].stamp) {
-            (Kind::Missing(_), _) | (_, None) => relative.to_string_lossy().into_owned(),
-            (_, Some(stamp)) if relative.as_os_str().is_empty() => {
+        let (source, stamp) = match &self.layout.cards[i].item {
+            Item::Stack(stack) => {
+                let source = &*stack.front().source;
+                let link = self.links.get(source).filter(|l| l.error.is_none());
+                (source, link.and_then(|l| l.stamp.as_ref()))
+            }
+            Item::File(file) => {
+                let missing = matches!(file.kind, Kind::Missing(_));
+                (&file.source, file.stamp.as_ref().filter(|_| !missing))
+            }
+        };
+        match stamp {
+            None => source.relative.to_string_lossy().into_owned(),
+            Some(stamp) if source.relative.as_os_str().is_empty() => {
                 let folder = stamp.path.parent().and_then(|p| p.file_name());
                 folder.unwrap_or_default().to_string_lossy().into_owned()
             }
-            (_, Some(stamp)) => title(&stamp.path),
+            Some(stamp) => title(&stamp.path),
         }
     }
     /// Draws what changes while the desk below it stays the same.
@@ -1653,15 +2184,12 @@ fn text(snap: &gtk::Snapshot, layout: &pango::Layout, x: f64, y: f64, color: &gd
     snap.append_layout(layout, color);
     snap.restore();
 }
-fn sheet_of_paper(snap: &gtk::Snapshot, area: Rect, light: f32) {
+fn sheet_of_paper(snap: &gtk::Snapshot, area: Rect) {
     let outline = gsk::RoundedRect::from_rect(area.into(), 0.);
     let blur = (area.w as f32 * 0.03).min(14.);
     let shadow = gdk::RGBA::new(0., 0., 0., 0.38);
     snap.append_outset_shadow(&outline, &shadow, 0., blur * 0.3, 0., blur);
-    snap.append_color(
-        &gdk::RGBA::new(light, light, light - 0.01, 1.),
-        &area.into(),
-    );
+    snap.append_color(&gdk::RGBA::new(0.975, 0.975, 0.965, 1.), &area.into());
     let edge = gdk::RGBA::new(0., 0., 0., 0.22);
     snap.append_border(&outline, &[1.; 4], &[edge; 4]);
 }
@@ -1796,13 +2324,68 @@ mod tests {
         }
         fn page_ink(&self, card: usize) -> usize {
             let (_, doc) = self.doc(card).unwrap();
-            let page = self.contents[card].page;
             let ink = doc.notes.as_ref().unwrap().strokes();
-            ink.filter(|(p, _)| Some(*p) == page).count()
+            ink.filter(|(p, _)| Some(*p) == self.page(card)).count()
+        }
+        /// Turns a stack to one of its pages.
+        pub fn open_page(&mut self, card: usize, page: i32) {
+            let sheets = self.stack(card).unwrap().sheets();
+            let place = sheets.iter().position(|s| s.page.page as i32 == page);
+            self.turn_to(card, place.unwrap(), 1);
+        }
+        /// The stacks with the pages in them. `*` is the front page.
+        pub fn stacks_now(&self) -> String {
+            let stack = |(_, stack): (usize, &Stack)| {
+                let sheet = |(i, s): (usize, &Sheet)| {
+                    let name = title(&s.source.relative);
+                    let front = if i == stack.top() { "*" } else { "" };
+                    let page = self.page_of(s).map_or("?".into(), |p| p.to_string());
+                    format!("{name}{page}{front}")
+                };
+                let sheets = stack.sheets().iter().enumerate().map(sheet);
+                sheets.collect::<Vec<_>>().join(" ")
+            };
+            self.stacks().map(stack).collect::<Vec<_>>().join(" | ")
+        }
+        /// Lets the camera come to its place.
+        fn arrive(&mut self) {
+            let anim = self.anim.take().unwrap();
+            self.set_view(anim.target);
+        }
+        /// Lets the pointer rest long enough.
+        fn wait(&mut self) {
+            let past = Instant::now() - HOLD;
+            match &mut self.grab {
+                Grab::Hold { since, .. } => *since = past,
+                Grab::Drag(drag) => drag.rest.1 = past,
+                _ => {}
+            }
+            self.tick();
+        }
+        fn grip(&self, card: usize) -> (f64, f64) {
+            let strip = self.strip(card).0;
+            (strip.x + 9., strip.y + 9.)
+        }
+        /// Moves the front page of a stack by so many widths and heights of a page.
+        fn take_page(&mut self, card: usize, x: f64, y: f64) {
+            let (from, to) = (self.at(card, 0.3, 0.3), self.at(card, 0.3 + x, 0.3 + y));
+            self.press(from.0, from.1, Tool::Hand, None);
+            self.wait();
+            self.drag(to.0, to.1, None);
+            self.release(to.0, to.1);
+        }
+        /// Drags a card by its title onto another one and lets it rest there.
+        fn join(&mut self, card: usize, onto: usize) {
+            let (from, to) = (self.grip(card), self.grip(onto));
+            self.press(from.0, from.1, Tool::Hand, None);
+            self.drag(to.0, to.1, None);
+            self.wait();
+            self.release(to.0, to.1);
         }
         /// Waits until the renderer has read a page, as the first frame does.
         pub fn read_page(&mut self, card: usize) {
-            let (path, page) = (self.doc(card).unwrap().0.clone(), self.page(card));
+            let path = self.doc(card).unwrap().0.clone();
+            let page = self.page(card).unwrap();
             let doc = self.docs.get_mut(&path).unwrap();
             let tile = crate::pdf::Tile {
                 page,
@@ -1829,60 +2412,300 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_page_leaves_the_stack_as_a_reference_to_the_same_pdf() {
+    /// A desk with two short PDFs, `a` with 4 pages and `b` with 2.
+    fn short() -> (Vault, Desk) {
         let v = Vault::new();
-        let mut d = v.with(&["Library/本.pdf"]);
-        let [a, b] = d.slider(0).unwrap();
-        d.press(a.0, a.1, Tool::Hand, None);
-        for (t, page) in [(0.5, 50), (2., 99), (93. / 99., 93)] {
-            d.drag(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, None);
-            assert_eq!(d.preview.unwrap().page, page);
-        }
-        d.release(b.0, b.1);
-        assert_eq!(d.page(0), 0, "the stack itself does not turn");
-
-        let r = d.preview_area(d.preview.unwrap());
-        assert_eq!(d.hit(r.x + 20., r.y + 20.), Hit::Preview);
-        d.press(r.x + 20., r.y + 20., Tool::Hand, None);
-        d.drag(r.x + 80., r.y + 300., None);
-        d.drag(r.x + 90., r.y + 320., None);
-        d.release(r.x + 90., r.y + 320.);
-        assert!(!d.previewing());
-        let saved = v.saved();
-        let cards = saved["cards"].as_array().unwrap();
-        assert_eq!(cards.len(), 2);
-        assert_eq!(cards[0]["source"], cards[1]["source"]);
-        assert_eq!(cards[1]["source"]["relative"], "Library/本.pdf");
-        assert_eq!(
-            (&cards[1]["page"], &cards[1]["single"]),
-            (&93.into(), &true.into())
-        );
-
-        let mut d = v.open("Desks/机");
-        assert_eq!((d.page(1), d.sheets(1)), (93, 0));
-        d.click(1, Action::Next);
-        assert_eq!((d.page(0), d.page(1)), (0, 94));
-        d.click(1, Action::Previous);
-        d.click(1, Action::Previous);
-        assert_eq!((d.page(0), d.page(1)), (0, 92));
-        // The same PDF again goes to its stack and not to a page of it.
-        d.add(v.root.join("Library/本.pdf"), None);
-        assert_eq!(d.contents.len(), 2);
+        fs::write(v.root.join("Library/a.pdf"), book(&["0", "1", "2", "3"])).unwrap();
+        fs::write(v.root.join("Library/b.pdf"), book(&["x", "y"])).unwrap();
+        let mut d = v.with(&["Library/a.pdf", "Library/b.pdf"]);
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        d.zoom_step(0.5);
+        d.arrive();
+        (v, d)
     }
     #[test]
-    fn a_click_on_the_preview_turns_the_stack() {
+    fn a_page_comes_off_its_stack_and_goes_back() {
+        let (v, mut d) = short();
+        let steps = d.undo.len();
+        d.take_page(0, 0., 1.5);
+        assert_eq!(d.stacks_now(), "a1* a2 a3 | b0* b1 | a0*");
+        assert_eq!((d.sheets(0), d.sheets(2)), (2, 0));
+        let (a, b) = (d.rect(0), d.rect(2));
+        assert!((b.x - a.x).abs() < 0.01 && (b.y - a.y - 1.5 * a.h).abs() < 0.01);
+        assert_eq!(v.open("Desks/机").stacks_now(), d.stacks_now());
+
+        // The page is dropped on the stack, first in passing and then after a rest.
+        let (from, to) = (d.grip(2), d.grip(0));
+        d.stroke(Tool::Hand, &[from, to]);
+        assert_eq!(d.stacks_now(), "a1* a2 a3 | b0* b1 | a0*");
+        d.undo();
+        d.join(2, 0);
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        d.undo();
+        assert_eq!(d.stacks_now(), "a1* a2 a3 | b0* b1 | a0*");
+        d.undo();
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        assert_eq!(d.undo.len(), steps);
+        d.redo();
+        d.redo();
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+    }
+    #[test]
+    fn a_saved_desk_opens_as_it_was() {
         let v = Vault::new();
+        fs::write(v.root.join("Desks/机/文.txt"), "a").unwrap();
+        let mut d = v.with(&["Library/本.pdf", "Desks/机/図.png", "Desks/机/文.txt"]);
+        // The stroke of a pen that tells a page from others that look the same.
+        let sheet = |sheet: &Sheet| {
+            let mut sheet = sheet.clone();
+            if [3, 5].contains(&sheet.page.page) {
+                sheet.page.near = vec![sheet.page.page.to_string()];
+            }
+            sheet
+        };
+        let sheets = d.stack(0).unwrap().sheets().iter().map(sheet).collect();
+        *d.stack_mut(0).unwrap() = Stack::new(sheets, 4).unwrap();
+        d.touch();
+        d.save().unwrap();
+        let saved = fs::read(v.root.join("Desks/机/.bookmap.json")).unwrap();
+        let saved: Layout = serde_json::from_slice(&saved).unwrap();
+        assert!(matches!(&saved.cards[0].item, Item::Stack(s) if s == d.stack(0).unwrap()));
+
+        let again = v.open("Desks/机");
+        assert_eq!(again.stacks_now(), d.stacks_now());
+        assert!(matches!(again.file(1).unwrap().kind, Kind::Image(_)));
+        assert!(matches!(again.file(2).unwrap().kind, Kind::Text(_)));
+    }
+    #[test]
+    fn a_page_that_did_not_leave_its_stack_stays_there() {
+        let (_v, mut d) = short();
+        let steps = d.undo.len();
+        for (x, y) in [(0., 0.), (0.3, 0.3)] {
+            d.take_page(0, x, y);
+            assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        }
+        // Resting above the own stack does not join both again, but coming back does.
+        let from = d.at(0, 0.3, 0.3);
+        d.press(from.0, from.1, Tool::Hand, None);
+        d.wait();
+        d.wait();
+        assert!(matches!(&d.grab, Grab::Drag(drag) if drag.onto.is_none()));
+        let away = d.at(0, 0.3, 1.8);
+        d.drag(away.0, away.1, None);
+        d.drag(from.0, from.1, None);
+        d.wait();
+        assert!(matches!(&d.grab, Grab::Drag(drag) if drag.onto.is_some()));
+        d.release(from.0, from.1);
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        assert_eq!(d.undo.len(), steps);
+    }
+    #[test]
+    fn a_drag_without_a_rest_moves_the_stack_or_the_desk() {
+        let (_v, mut d) = short();
+        let place = |d: &Desk, id| {
+            let c = &d.layout.cards[d.index(id).unwrap()];
+            (c.x, c.y)
+        };
+        let id = d.layout.cards[0].id;
+        let (from, center) = (place(&d, id), d.layout.cx);
+        let body = d.at(0, 0.5, 0.5);
+        d.stroke(Tool::Hand, &[body, (body.0 - 50., body.1)]);
+        assert_eq!(place(&d, id), from);
+        assert!(d.layout.cx > center);
+        let grip = d.grip(0);
+        d.stroke(Tool::Hand, &[grip, (grip.0, grip.1 + 300.)]);
+        assert_eq!(d.stacks_now(), "b0* b1 | a0* a1 a2 a3", "it is on top now");
+        assert!(place(&d, id).1 > from.1);
+
+        // The title takes a page off with any tool. On the page itself, a pen writes.
+        let body = d.at(1, 0.5, 0.5);
+        d.press(body.0, body.1, Tool::Note, None);
+        d.wait();
+        assert!(d.writing());
+        d.release(body.0, body.1);
+        let grip = d.grip(1);
+        d.press(grip.0, grip.1, Tool::Note, None);
+        d.wait();
+        d.drag(grip.0 + 400., grip.1, None);
+        d.release(grip.0 + 400., grip.1);
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* a2 a3 | a0*");
+        // The only page of a stack moves as the stack that it is.
+        let steps = d.undo.len();
+        d.take_page(2, 0.2, 0.);
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* a2 a3 | a0*");
+        assert_eq!(d.undo.len(), steps + 1);
+    }
+    #[test]
+    fn stacks_of_two_pdfs_become_one() {
+        let (v, mut d) = short();
+        d.open_page(0, 2);
+        d.join(1, 0);
+        assert_eq!(d.stacks_now(), "a0 a1 b0* b1 a2 a3");
+        assert_eq!(
+            (d.title(0), d.count(0).unwrap()),
+            ("b".into(), "1 / 2".into())
+        );
+        let line = [d.at(0, 0.2, 0.2), d.at(0, 0.4, 0.3)];
+        d.stroke(Tool::Note, &line);
+        drop(d);
+        let mut d = v.open("Desks/机");
+        assert_eq!(d.stacks_now(), "a0 a1 b0* b1 a2 a3");
+        assert_eq!(d.page_ink(0), 1);
+        // The buttons follow the PDF of the front page and stay in the stack.
+        d.click(0, Action::Next);
+        assert_eq!(d.stacks_now(), "a0 a1 b0 b1* a2 a3");
+        d.click(0, Action::Next);
+        assert_eq!(d.stacks_now(), "a0 a1 b0 b1* a2 a3");
+    }
+    #[test]
+    fn leaving_a_stack_calls_the_union_off() {
+        let (_v, mut d) = short();
+        let (from, to) = (d.grip(1), d.grip(0));
+        d.press(from.0, from.1, Tool::Hand, None);
+        d.drag(to.0, to.1, None);
+        d.wait();
+        assert!(matches!(&d.grab, Grab::Drag(drag) if drag.onto.is_some()));
+        d.drag(to.0 + 5., to.1, None);
+        assert!(matches!(&d.grab, Grab::Drag(drag) if drag.onto.is_some()));
+        d.drag(to.0 - 400., to.1, None);
+        d.drag(to.0, to.1, None);
+        d.release(to.0, to.1);
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+        d.undo();
+        assert_eq!(d.stacks_now(), "a0* a1 a2 a3 | b0* b1");
+    }
+    #[test]
+    fn the_wheel_turns_a_stack_on_its_slider() {
+        let (v, mut d) = short();
+        let [a, _] = d.slider(0).unwrap();
+        let zoom = d.zoom();
+        for (dy, front) in [(1., 1), (0.5, 1), (0.5, 2), (2., 0), (-1., 3)] {
+            d.wheel(a.0, a.1, dy, false);
+            assert_eq!(d.page(0), Some(front));
+        }
+        assert_eq!(d.zoom(), zoom);
+        let body = d.at(0, 0.5, 0.5);
+        d.wheel(body.0, body.1, 1., false);
+        assert_eq!(d.page(0), Some(3));
+        assert!(d.zoom() < zoom);
+
+        // A drag goes far at once, also with a pen.
+        drop(d);
         let mut d = v.with(&["Library/本.pdf"]);
-        let [a, b] = d.slider(0).unwrap();
-        // A pen works the slider, too, instead of writing on it.
-        d.stroke(Tool::Note, &[a, b]);
-        assert_eq!((d.preview.unwrap().page, d.can_undo()), (99, true));
+        let card = d.layout.cards.len() - 1;
+        let [a, b] = d.slider(card).unwrap();
+        d.press(a.0, a.1, Tool::Note, None);
+        for (t, page) in [(50. / 99., 50), (2., 99), (93. / 99., 93)] {
+            d.drag(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, None);
+            assert_eq!(d.page(card), Some(page));
+        }
+        d.release(0., 0.);
+        assert_eq!(d.page(card), Some(93));
+    }
+    #[test]
+    fn the_buttons_go_to_the_next_page_wherever_it_lies() {
+        let (_v, mut d) = short();
+        d.open_page(0, 1);
+        d.take_page(0, 0., 1.5);
+        assert_eq!(d.stacks_now(), "a0 a2* a3 | b0* b1 | a1*");
+        d.open_page(0, 0);
+        let place = d.view().screen(d.rect(0));
+        let near = |a: Rect, b: Rect| (a.x - b.x).hypot(a.y - b.y) < 0.01 && a.w == b.w;
+        // From the stack to the page beside it, and on to page 2 in the stack.
+        d.click(0, Action::Next);
+        assert_eq!(d.stacks_now(), "a0* a2 a3 | b0* b1 | a1*");
+        d.arrive();
+        assert!(near(d.view().screen(d.rect(2)), place));
+        let button = d
+            .strip(2)
+            .1
+            .iter()
+            .find(|(a, _)| *a == Action::Next)
+            .unwrap()
+            .1;
+        let at = (button.x + 5., button.y + 5.);
+        d.press(at.0, at.1, Tool::Hand, None);
+        d.release(at.0, at.1);
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* | a0 a2* a3");
+        // The camera is still on its way, but the next press already reaches the button.
+        assert!(d.anim.is_some());
+        d.press(at.0, at.1, Tool::Hand, None);
+        d.release(at.0, at.1);
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* | a0 a2 a3*");
+        assert!(near(d.view().screen(d.rect(2)), place));
+        // The keys do the same for the page in the middle of the window.
+        let r = d.rect(2);
+        d.center(r.x + r.w / 2., r.y + r.h / 2.);
         d.turn(-1);
-        let r = d.preview_area(d.preview.unwrap());
-        d.stroke(Tool::Hand, &[(r.x + 9., r.y + 9.)]);
-        assert_eq!((d.page(0), d.contents.len()), (98, 1));
-        assert!(!d.previewing());
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* | a0 a2* a3");
+        d.turn(-1);
+        assert_eq!(d.stacks_now(), "b0* b1 | a0 a2* a3 | a1*");
+        d.turn(-1);
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* | a0* a2 a3");
+    }
+    #[test]
+    fn a_pdf_comes_back_with_the_pages_that_are_missing() {
+        let (v, mut d) = short();
+        d.take_page(0, 0., 1.5);
+        let steps = d.undo.len();
+        d.add(v.root.join("Library/a.pdf"), None);
+        assert_eq!(d.stacks_now(), "a1* a2 a3 | b0* b1 | a0*");
+        assert_eq!(d.undo.len(), steps, "nothing is missing");
+        d.anim = None;
+        d.click(0, Action::Close);
+        assert_eq!(d.stacks_now(), "b0* b1 | a0*");
+        assert_eq!(d.neighbour(1, 1), None);
+        d.add(v.root.join("Library/a.pdf"), None);
+        assert_eq!(d.stacks_now(), "b0* b1 | a0* | a1* a2 a3");
+    }
+    #[test]
+    fn new_pages_follow_the_page_before_them() {
+        let (v, mut d) = short();
+        d.open_page(0, 1);
+        d.take_page(0, 0., 1.5);
+        assert_eq!(d.stacks_now(), "a0 a2* a3 | b0* b1 | a1*");
+        let a = v.root.join("Library/a.pdf");
+        fs::write(&a, book(&["0", "1", "new", "2", "3", "last"])).unwrap();
+        d.refresh();
+        let now = "a0 a3* a4 a5 | b0* b1 | a1* a2";
+        assert_eq!(d.stacks_now(), now);
+        d.undo();
+        assert_eq!(d.stacks_now(), "a0 a1* a2 a3 a4 a5 | b0* b1");
+        d.redo();
+        assert_eq!(d.stacks_now(), now);
+        drop(d);
+        let mut d = v.open("Desks/机");
+        assert_eq!(d.stacks_now(), now);
+        // Pages that the user took away do not come back, and no new ones after them.
+        d.set_view(d.fit_view());
+        d.click(0, Action::Close);
+        fs::write(&a, book(&["0", "1", "new", "2", "3", "last", "end"])).unwrap();
+        d.refresh();
+        assert_eq!(d.stacks_now(), "b0* b1 | a1* a2");
+    }
+    #[test]
+    fn a_page_that_lies_alone_waits_when_its_pdf_loses_it() {
+        let (v, mut d) = short();
+        d.open_page(0, 1);
+        d.take_page(0, 0., 1.5);
+        let a = v.root.join("Library/a.pdf");
+        let whole = fs::read(&a).unwrap();
+        fs::write(&a, book(&["0", "2", "3"])).unwrap();
+        d.refresh();
+        assert_eq!(d.stacks_now(), "a0 a1* a2 | b0* b1 | a?*");
+        d.touch();
+        d.save().unwrap();
+        fs::write(&a, whole).unwrap();
+        d.refresh();
+        assert_eq!(d.stacks_now(), "a0 a2* a3 | b0* b1 | a1*");
+        // The PDF itself goes away for a while.
+        fs::rename(&a, v.root.join("Library/c.pdf")).unwrap();
+        let mut d = v.open("Desks/机");
+        assert_eq!(d.stacks_now(), "a? a?* a? | b0* b1 | a?*");
+        assert_eq!(d.title(0), "Library/a.pdf");
+        fs::rename(v.root.join("Library/c.pdf"), &a).unwrap();
+        d.refresh();
+        assert_eq!(d.stacks_now(), "a0 a2* a3 | b0* b1 | a1*");
     }
     #[test]
     fn ink_stays_with_what_it_was_written_on() {
@@ -1898,7 +2721,7 @@ mod tests {
         let count = |d: &Desk| {
             (
                 d.page_ink(0),
-                d.layout.cards[1].ink.len(),
+                d.file(1).unwrap().ink.len(),
                 d.layout.ink.len(),
             )
         };
@@ -1912,7 +2735,7 @@ mod tests {
 
         // The other history steps of this session, then the ink again after a restart.
         d.click(1, Action::Close);
-        assert_eq!(d.contents.len(), 1);
+        assert_eq!(d.layout.cards.len(), 1);
         d.undo();
         assert_eq!(count(&d), (1, 1, 1));
         let before = d.layout.ink[0].points.clone();
@@ -1933,9 +2756,11 @@ mod tests {
         let v = Vault::new();
         fs::write(v.root.join("Library/別.pdf"), pdf(3)).unwrap();
         let mut d = v.with(&["Library/本.pdf", "Library/別.pdf"]);
+        let ids = [0, 1].map(|i| d.layout.cards[i].id);
         let state = |d: &Desk| {
-            let x = d.layout.cards.first().map(|c| c.x);
-            (d.page_ink(0), d.page_ink(1), d.layout.ink.len(), x)
+            let [a, b] = ids.map(|id| d.index(id).unwrap());
+            let x = d.layout.cards[a].x;
+            (d.page_ink(a), d.page_ink(b), d.layout.ink.len(), x)
         };
         let mut states = vec![state(&d)];
         for card in [0, 1, 0] {
@@ -1945,8 +2770,7 @@ mod tests {
         }
         d.stroke(Tool::Note, &[(5., 5.), (9., 9.)]);
         states.push(state(&d));
-        let strip = d.strip(0).0;
-        let grip = (strip.x + 9., strip.y + 9.);
+        let grip = d.grip(0);
         d.stroke(Tool::Hand, &[grip, (grip.0 - 80., grip.1)]);
         states.push(state(&d));
         d.run(Command::ClearInk(None));
@@ -1969,7 +2793,7 @@ mod tests {
     fn only_the_pdf_pen_reaches_the_exported_file() {
         let v = Vault::new();
         let mut d = v.with(&["Library/本.pdf"]);
-        d.turn_to(0, 4);
+        d.open_page(0, 4);
         d.read_page(0);
         let note = [d.at(0, 0.1, 0.8), d.at(0, 0.3, 0.8)];
         d.stroke(Tool::Note, &note);
@@ -1994,8 +2818,8 @@ mod tests {
         let copy = v.root.join("Library/書き出し.pdf");
         crate::pdf::export(&v.root.join("Library/本.pdf"), &copy, &strokes, None).unwrap();
         let mut d = v.with(&["Library/書き出し.pdf"]);
-        let exported = d.contents.len() - 1;
-        d.turn_to(exported, 4);
+        let exported = d.layout.cards.len() - 1;
+        d.open_page(exported, 4);
         d.read_page(exported);
         let (_, doc) = d.doc(exported).unwrap();
         let on = |x, y| doc.pages.annotation_at(4, x, y, 1.).is_some();
@@ -2011,7 +2835,7 @@ mod tests {
         let book = v.root.join("Library/本.pdf");
         fs::write(&book, "half a file").unwrap();
         d.refresh();
-        assert!(matches!(d.contents[0].kind, Kind::Missing(_)));
+        assert!(d.doc(0).is_none());
         let mut new = pdf(100);
         new.extend(b"% synchronized\n");
         fs::write(&book, new).unwrap();
@@ -2031,7 +2855,7 @@ mod tests {
         let copy = d.file.strip_prefix(&v.root).unwrap().to_owned();
         drop(d);
         let d = v.open(copy.to_str().unwrap());
-        assert_eq!((d.contents.len(), d.layout.ink.len()), (1, 1));
+        assert_eq!((d.layout.cards.len(), d.layout.ink.len()), (1, 1));
     }
     #[test]
     fn ink_waits_until_the_desk_can_be_saved() {
@@ -2066,15 +2890,51 @@ mod tests {
   "zoom": 1.0,
   "height": 770.0
 }"#;
-        let layout: Layout = serde_json::from_str(old).unwrap();
-        assert_eq!(serde_json::to_string_pretty(&layout).unwrap(), old);
-        fs::write(v.root.join("Desks/古い机.json"), old).unwrap();
+        let file = v.root.join("Desks/古い机.json");
+        fs::write(&file, old).unwrap();
         let mut d = v.open("Desks/古い机.json");
-        assert_eq!((d.page(0), d.message.as_str()), (10, ""));
+        assert_eq!((d.page(0), d.message.as_str()), (Some(10), ""));
+        d.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            old,
+            "only a change is saved"
+        );
         d.click(0, Action::Next);
         d.save().unwrap();
         drop(d);
-        assert_eq!(v.open("Desks/古い机.json").page(0), 11);
+        let d = v.open("Desks/古い机.json");
+        assert_eq!((d.page(0), d.sheets(0)), (Some(11), SHEETS));
+    }
+    #[test]
+    fn older_desks_get_each_page_once() {
+        let v = Vault::new();
+        let names = ["0", "1", "2", "3"];
+        let pdf = v.root.join("Library/a.pdf");
+        fs::write(&pdf, book(&names)).unwrap();
+        let at = Contents::read(&pdf).unwrap();
+        v.open("Desks/机")
+            .shelf
+            .keep(&at.layout, &at.pages)
+            .unwrap();
+        let card = |page, single| {
+            serde_json::json!({
+                "source": { "base": "root", "id": null, "relative": "Library/a.pdf" },
+                "x": 0, "y": 0, "scroll": 0, "page": page, "at": at.layout, "single": single,
+            })
+        };
+        let cards = [card(1, false), card(1, true), card(3, true), card(3, true)];
+        let desk = serde_json::json!({ "cards": cards, "cx": 0, "cy": 0, "zoom": 1 });
+        let file = v.root.join("Desks/机/.bookmap.json");
+        fs::write(&file, desk.to_string()).unwrap();
+        assert_eq!(v.open("Desks/机").stacks_now(), "a0 a2* | a1* | a3*");
+        // The PDF got a page and arrives after the desk.
+        fs::remove_file(&pdf).unwrap();
+        let mut d = v.open("Desks/机");
+        assert_eq!((d.stacks_now().as_str(), d.layout.cards.len()), ("", 4));
+        fs::write(&pdf, book(&["new", "0", "1", "2", "3"])).unwrap();
+        d.refresh();
+        assert_eq!(d.stacks_now(), "a0 a1 a3* | a2* | a4*");
     }
     #[test]
     fn a_desk_with_unreadable_ink_does_not_open() {

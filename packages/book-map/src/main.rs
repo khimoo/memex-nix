@@ -10,6 +10,7 @@ mod notebook;
 mod pages;
 mod pdf;
 mod place;
+mod stack;
 mod store;
 mod view;
 mod window;

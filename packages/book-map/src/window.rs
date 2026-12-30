@@ -231,14 +231,14 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
         move || {
             let d = desk.borrow();
             let (x, y) = pointer.get();
-            let name = if d.panning() {
+            let name = if d.moving() {
                 "grabbing"
             } else if space.get() {
                 "grab"
             } else {
                 match d.hit(x, y) {
                     Hit::Button(..) | Hit::Slider(_) => "pointer",
-                    Hit::Preview | Hit::Title(_) => "grab",
+                    Hit::Title(_) => "grab",
                     _ if tool.get() == Tool::Hand => "grab",
                     _ => "crosshair",
                 }
@@ -324,11 +324,14 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
     let motion = gtk::EventControllerMotion::new();
     let hover = glib::clone!(
         #[strong]
+        desk,
+        #[strong]
         pointer,
         #[strong]
         set_cursor,
         move |_: &gtk::EventControllerMotion, x: f64, y: f64| {
             pointer.set((x, y));
+            desk.borrow_mut().hover(x, y);
             set_cursor();
         }
     );
@@ -626,8 +629,6 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
                 Key::minus | Key::KP_Subtract => d.zoom_step(0.7),
                 Key::Page_Up => d.turn(-1),
                 Key::Page_Down => d.turn(1),
-                Key::Left | Key::Up if d.previewing() => d.turn(-1),
-                Key::Right | Key::Down if d.previewing() => d.turn(1),
                 Key::Left => d.pan(-96., 0.),
                 Key::Right => d.pan(96., 0.),
                 Key::Up => d.pan(0., -96.),
@@ -636,7 +637,6 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
                     drop(d);
                     full.emit_clicked()
                 }
-                Key::Escape if d.dismiss() => {}
                 Key::Escape if win.is_fullscreen() => {
                     drop(d);
                     win.unfullscreen()

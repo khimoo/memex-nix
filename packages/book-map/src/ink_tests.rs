@@ -103,7 +103,7 @@ impl Vault {
 impl Desk {
     /// Writes a line on the page that a card shows.
     fn note(&mut self, card: usize, page: i32) {
-        self.turn_to(card, page);
+        self.open_page(card, page);
         let line = [self.at(card, 0.2, 0.2), self.at(card, 0.4, 0.3)];
         self.stroke(Tool::Note, &line);
     }
@@ -133,13 +133,13 @@ const PLAIN: &str = r#"{"AddStroke":{"pdf":null,"points":[[1400.0,900.0,0.5],[14
 
 #[test]
 fn ink_and_cards_follow_their_pages() {
-    for (after, ink, lost) in [
-        ("xabc-de", vec![0, 0, 1, 0, 1, 0, 0], 0),
-        ("ac-de", vec![0, 0, 1, 0, 0], 1),
+    for (after, front, ink, lost) in [
+        ("xabc-de", 2, vec![0, 0, 1, 0, 1, 0, 0], 0),
+        ("ac-de", 1, vec![0, 0, 1, 0, 0], 1),
         // The number of pages stays the same.
-        ("b-aced", vec![1, 1, 0, 0, 0, 0], 0),
-        ("axc-de", vec![0, 0, 0, 1, 0, 0], 1),
-        ("abc--de", vec![0, 1, 0, 0, 0, 0, 0], 1),
+        ("b-aced", 0, vec![1, 1, 0, 0, 0, 0], 0),
+        ("axc-de", 1, vec![0, 0, 0, 1, 0, 0], 1),
+        ("abc--de", 1, vec![0, 1, 0, 0, 0, 0, 0], 1),
     ] {
         let v = Vault::new();
         v.put(BOOK, "abc-de");
@@ -153,8 +153,10 @@ fn ink_and_cards_follow_their_pages() {
                 (ink.clone(), lost),
                 "{after}"
             );
-            let page = after.find('b').map(|p| p as i32);
-            assert_eq!(d.contents[0].page, page, "{after}");
+            // Another page is in front only if the PDF does not have that one any more.
+            assert_eq!(d.page(0), Some(front), "{after}");
+            let pages = d.stack(0).unwrap().sheets().iter().map(|s| s.page.page);
+            assert!(pages.eq(0..after.len()), "{after}");
             assert_eq!(d.notice().is_empty(), lost == 0, "{after}");
         };
         d.refresh();
@@ -168,7 +170,7 @@ fn ink_and_cards_follow_their_pages() {
     }
 }
 #[test]
-fn a_page_that_is_gone_takes_no_ink_and_can_be_given_a_new_place() {
+fn ink_of_a_page_that_is_gone_can_be_given_a_new_place() {
     let v = Vault::new();
     v.put(BOOK, "abc");
     let mut d = v.with(&[BOOK]);
@@ -176,13 +178,9 @@ fn a_page_that_is_gone_takes_no_ink_and_can_be_given_a_new_place() {
     d.note(0, 1);
     v.put(BOOK, "axc");
     d.refresh();
-    assert!(d.is_lost(0));
-    let before = d.undo.len();
-    let line = [d.at(0, 0.2, 0.2), d.at(0, 0.4, 0.3)];
-    d.stroke(Tool::Note, &line);
-    assert_eq!(d.undo.len(), before);
-
-    d.turn_to(0, 1);
+    assert_eq!(d.lost(0), 2);
+    // The new page is where the old one was.
+    assert_eq!(d.page(0), Some(1));
     d.choose(0, "2ページにあった手書き（2 本）");
     assert_eq!((d.ink_by_page(0), d.lost(0)), (vec![0, 2, 0], 0));
     assert_eq!(d.notice(), "");
@@ -215,7 +213,7 @@ fn ink_moves_with_its_pdf_and_not_to_a_copy() {
     // Two PDFs change their names.
     fs::write(v.root.join("Library/a.pdf"), book(&["x", "y"])).unwrap();
     let mut d = v.with(&["Library/a.pdf"]);
-    let card = d.contents.len() - 1;
+    let card = d.layout.cards.len() - 1;
     d.note(card, 1);
     drop(d);
     v.mv("Library/a.pdf", "Library/s.pdf");
@@ -279,7 +277,7 @@ fn another_pdf_at_the_same_path_does_not_show_the_ink() {
     v.put(BOOK, "xyz");
     let d = v.open("Desks/机");
     assert_eq!((d.ink_by_page(0), d.lost(0)), (vec![0; 3], 1));
-    assert!(d.is_lost(0));
+    assert_eq!(d.page(0), Some(1));
     drop(d);
     let d = v.with(&["Library/元.pdf"]);
     assert_eq!(d.ink_by_page(1), [0, 1, 0]);
@@ -484,27 +482,6 @@ fn old_notebooks_with_uncertain_pages_wait_for_the_user() {
     b.pull(&a, "Desks");
     let on_b = b.with(&[BOOK]);
     assert_eq!((on_b.ink_by_page(0), on_b.lost(0)), (vec![0, 0, 1], 1));
-}
-#[test]
-fn an_old_card_waits_if_its_number_can_mean_two_pages() {
-    let v = Vault::new();
-    v.put(BOOK, "abc");
-    let mut d = v.with(&[BOOK]);
-    d.note(0, 1);
-    drop(d);
-    let file = v.root.join("Desks/机/.bookmap.json");
-    let mut desk = v.saved();
-    desk["cards"][0].as_object_mut().unwrap().remove("at");
-    let old = desk.to_string();
-    fs::write(&file, &old).unwrap();
-    let d = v.open("Desks/机");
-    assert_eq!((d.is_lost(0), d.page(0)), (false, 1));
-    drop(d);
-    v.put(BOOK, "xabc");
-    let mut d = v.open("Desks/机");
-    assert!(d.is_lost(0));
-    d.click(0, Action::Next);
-    assert_eq!((d.is_lost(0), d.page(0)), (false, 2));
 }
 #[test]
 fn a_damaged_file_is_reported_and_kept() {

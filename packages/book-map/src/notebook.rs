@@ -254,21 +254,16 @@ impl Shelf {
             .join(layout)
             .with_extension("json")
     }
-    fn layout(&self, layout: &str) -> Option<contents::Pages> {
+    /// The pages of a PDF in an older state.
+    pub fn layout(&self, layout: &str) -> Option<contents::Pages> {
         read(&fs::read(self.layout_file(layout)).ok()?).ok()
     }
     /// Saves the pages of a PDF, so that a reference to one of them can be followed later.
-    pub fn keep(&self, pdf: &Contents) -> Result<()> {
+    pub fn keep(&self, layout: &str, pages: &contents::Pages) -> Result<()> {
         // A damaged file is replaced, since its content follows from its name.
-        match self.layout(&pdf.layout) {
-            Some(pages) if pages == pdf.pages => Ok(()),
-            _ => write_file(&self.layout_file(&pdf.layout), &pdf.pages).map(|_| ()),
-        }
-    }
-    pub fn find(&self, page: &PageRef, pdf: &Contents) -> Option<usize> {
-        match page.at == pdf.layout {
-            true => pdf.find(page, &pdf.pages),
-            false => pdf.find(page, &self.layout(&page.at)?),
+        match self.layout(layout) {
+            Some(saved) if saved == *pages => Ok(()),
+            _ => write_file(&self.layout_file(layout), pages).map(|_| ()),
         }
     }
 
@@ -515,18 +510,6 @@ impl Notebook {
         self.locate();
         true
     }
-    /// Whether a page number means the same page in every state of the PDF that is known.
-    pub fn is_certain(&self, page: usize) -> bool {
-        self.known.layouts.iter().all(|at| {
-            let near = vec![];
-            let then = PageRef {
-                at: at.clone(),
-                page,
-                near,
-            };
-            self.shelf.find(&then, &self.pdf) == Some(page)
-        })
-    }
     /// Without handwriting, another PC can still decide which notebook the PDF has.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.store.undo.is_empty() && self.store.redo.is_empty()
@@ -658,7 +641,7 @@ impl Notebook {
 
     pub fn save(&mut self) -> Result<()> {
         if self.ink.changed || self.about.changed {
-            self.shelf.keep(&self.pdf)?;
+            self.shelf.keep(&self.pdf.layout, &self.pdf.pages)?;
         }
         if self.ink.changed && Own::<Entries>::open(self.ink.file.clone()).is_err() {
             // The file was damaged after it was opened, so the marks in it go to another one.

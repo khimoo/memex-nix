@@ -19,6 +19,9 @@ const before = (renames, p) => renames.reduceRight((q, r) => move(q, r.to, r.fro
 
 class InvalidDesk extends Error {}
 
+/** What a card shows: one file, or the pages of a stack, which can come from several PDFs. */
+const parts = (card) => card?.stack ?? [card];
+
 function parse(bytes) {
   let layout;
   try {
@@ -29,9 +32,10 @@ function parse(bytes) {
   } catch {
     throw new InvalidDesk('JSON を読めません');
   }
-  const known = ({ source } = {}) =>
-    typeof source?.relative === 'string' && [undefined, null, 'desk', 'root'].includes(source.base);
-  if (!Array.isArray(layout?.cards) || !layout.cards.every((card) => known(card ?? {}))) {
+  const known = (part) => typeof part?.source?.relative === 'string'
+    && [undefined, null, 'desk', 'root'].includes(part.source.base);
+  const readable = (card) => Array.isArray(parts(card)) && parts(card).every(known);
+  if (!Array.isArray(layout?.cards) || !layout.cards.every(readable)) {
     throw new InvalidDesk('机の形式が違います');
   }
   return layout;
@@ -44,15 +48,15 @@ function follow(bytes, file, renames, realPath) {
   // A conflict copy can move without its folder.
   const oldFolder = path.dirname(before(renames, file));
   let changed = false;
-  for (const card of layout.cards) {
-    const { base, id, relative } = card.source;
+  for (const part of layout.cards.flatMap(parts)) {
+    const { base, id, relative } = part.source;
     // Book Map finds a book with an id by its marker file, not by its path.
     if ((base == null && id != null) || !visible(relative)) continue;
     const from = (desk) =>
       normalizePath(path.posix.join({ desk, root: '' }[base] ?? 'Library', relative));
     const target = after(renames, from(oldFolder));
     if (target === from(folder) || !visible(target)) continue;
-    card.source = under(folder, target)
+    part.source = under(folder, target)
       ? { base: 'desk', id: null, relative: path.posix.relative(realPath(folder), realPath(target)) }
       : { base: 'root', id: null, relative: realPath(target) };
     changed = true;

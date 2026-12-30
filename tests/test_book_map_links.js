@@ -299,3 +299,21 @@ test('an unreadable notebook is reported and does not stop the others', async ()
   assert.equal(notices.length, 1);
   assert.ok(notices[0].includes('Desks/.bookmap/n1'));
 });
+
+test('every page run of a stack follows its PDF', async () => {
+  const run = (source, first, last) => ({ source, at: 'a1', first, last, near: [[first, ['b2']]] });
+  const stacks = (...runs) => JSON.stringify({
+    cards: [{ stack: runs, top: 1, x: 1, y: 2 }, { source: desk_('図/a.png'), x: 3, y: 4, scroll: 0 }],
+    cx: 0, cy: 0, zoom: 1, height: 770,
+  }, null, 2);
+  const book = root_('Library/本/本.pdf');
+  write('Library/c.pdf');
+  write(A, stacks(run(book, 0, 3), run(root_('Library/c.pdf'), 0, 0), run(book, 5, 9)));
+  rename('Library/本/本.pdf', 'Desks/卒論/本.pdf');
+  rename('Desks/卒論/図', 'Desks/卒論/画像');
+  await settle();
+  const moved = desk_('本.pdf');
+  assert.equal(read(A), stacks(run(moved, 0, 3), run(root_('Library/c.pdf'), 0, 0), run(moved, 5, 9))
+    .replace('図/a.png', '画像/a.png'));
+  assert.deepEqual(notices, []);
+});

@@ -97,20 +97,25 @@ impl Pages {
         self.queue.clear();
     }
 
-    /// Draws one page into `area` and notes which tiles are still missing.
+    /// Draws one page into `area` and notes which tiles are still missing. `depth` counts the
+    /// sheets in front of it. Below the first one, a rough page is enough.
     pub fn draw(
         &mut self,
         snap: &gtk::Snapshot,
         page: i32,
         area: Rect,
         window: (f64, f64),
+        depth: i32,
         scale: i32,
     ) {
         let (x, y) = (area.x as f32, area.y as f32);
         let (page_w, page_h) = (area.w as f32, area.h as f32);
         let (w, h) = (window.0 as f32, window.1 as f32);
         let z = (area.w / PAGE_W) as f32;
-        let level = (z * scale as f32).log2().ceil().clamp(-3., 4.) as i32;
+        let level = match depth {
+            0 | 1 => (z * scale as f32).log2().ceil().clamp(-3., 4.) as i32,
+            _ => -3,
+        };
         snap.push_clip(&area.into());
         for l in -3..=level {
             let s = 2f32.powi(l);
@@ -147,8 +152,8 @@ impl Pages {
                     } else if (l == level || l == -3) && !self.failed.contains(&k) {
                         let distance = (dx + tw.min(512) as f32 * z / s / 2. - w / 2.)
                             .hypot(dy + th.min(512) as f32 * z / s / 2. - h / 2.);
-                        self.queue
-                            .push((distance + if l == -3 { 0. } else { w + h }, k));
+                        let later = depth as f32 + if l == -3 { 0. } else { 1. };
+                        self.queue.push((distance + later * (w + h), k));
                     }
                 }
             }

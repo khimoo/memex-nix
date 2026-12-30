@@ -55,13 +55,13 @@ impl Place {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     Desk,
     Root,
 }
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Source {
     /// What `relative` starts from. None is the Library, and only then `id` has a meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]

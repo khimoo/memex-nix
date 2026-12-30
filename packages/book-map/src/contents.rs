@@ -129,6 +129,53 @@ impl Contents {
         (then.len() == now.len()).then(|| now[nth])
     }
 
+    /// Where each page of an older state is now. `near` has the lines that some pages had then.
+    ///
+    /// Unlike `find`, this may guess: a page that changed its look is followed by its place among
+    /// the others. That is good enough for a place on the desk, but not for handwriting.
+    pub fn follow(&self, then: &Pages, near: &HashMap<usize, Vec<String>>) -> Vec<Option<usize>> {
+        if *then == self.pages && near.is_empty() {
+            return (0..then.len()).map(Some).collect();
+        }
+        let mut to = vec![None; then.len()];
+        let mut from = vec![None; self.pages.len()];
+        let (marked, others): (Vec<_>, Vec<_>) =
+            (0..then.len()).partition(|page| near.contains_key(page));
+        for page in marked.into_iter().chain(others) {
+            let reference = PageRef {
+                at: String::new(),
+                page,
+                near: near.get(&page).cloned().unwrap_or_default(),
+            };
+            if let Some(now) = self.find(&reference, then).filter(|&j| from[j].is_none()) {
+                (to[page], from[now]) = (Some(now), Some(page));
+            }
+        }
+        // Pages that look alike are still more likely to be each other than to be another page.
+        for page in (0..then.len())
+            .filter(|&page| to[page].is_none())
+            .collect::<Vec<_>>()
+        {
+            let same = |&now: &usize| from[now].is_none() && self.pages[now] == then[page];
+            if let Some(now) = (0..from.len()).find(same) {
+                (to[page], from[now]) = (Some(now), Some(page));
+            }
+        }
+        // The old page that comes after the one before.
+        let mut next = 0;
+        for (now, from) in from.into_iter().enumerate() {
+            match from {
+                Some(page) => next = page + 1,
+                None if to.get(next) == Some(&None) => {
+                    to[next] = Some(now);
+                    next += 1;
+                }
+                None => {}
+            }
+        }
+        to
+    }
+
     /// Whether the PDF has a page of `then` that cannot be a page of any other PDF by chance.
     pub fn shares_a_page(&self, then: &Pages) -> bool {
         let mut known = self.pages.iter().filter(|p| !p.starts_with(BLANK));
@@ -186,6 +233,29 @@ mod tests {
                 "{old} {page} {new}"
             );
         }
+    }
+    #[test]
+    fn a_page_with_another_look_is_followed_by_its_place() {
+        for (old, new, to) in [
+            ("abc", "abc", [Some(0), Some(1), Some(2)]),
+            ("abc", "axc", [Some(0), Some(1), Some(2)]),
+            ("abc", "xaybzc", [Some(1), Some(3), Some(5)]),
+            ("abc", "cab", [Some(1), Some(2), Some(0)]),
+            ("abc", "ac", [Some(0), None, Some(1)]),
+            ("abc", "axyc", [Some(0), Some(1), Some(3)]),
+            ("abc", "xyz", [Some(0), Some(1), Some(2)]),
+            ("abc", "x", [Some(0), None, None]),
+            ("---", "----", [Some(0), Some(1), Some(2)]),
+        ] {
+            let then = contents(old).pages;
+            let near = HashMap::new();
+            assert_eq!(contents(new).follow(&then, &near), to, "{old} {new}");
+        }
+        // The line moved to another page, so the two pages changed their places.
+        let near = HashMap::from([(1, vec!["x".to_string()])]);
+        let now = lined("---", &[(2, "x")]);
+        let to = [Some(0), Some(2), Some(1)];
+        assert_eq!(now.follow(&contents("---").pages, &near), to);
     }
     #[test]
     fn handwriting_in_the_pdf_tells_equal_pages_apart() {
