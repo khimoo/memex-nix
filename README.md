@@ -82,6 +82,8 @@ Home Manager では `homeModules.reading-desk` が library-sync と quaderno-syn
 - 隠しファイル、リンク、中にある別の Git リポジトリ、QUADERNO、Vault のほかの場所は対象外です。
 - Git で判定できないとき、またはフォルダが一つでもないときは、変更せずに停止します。
 
+同じ3つのフォルダを quaderno-sync の検索先（`services.quaderno-sync.linkRoots`）にも設定します。端末から新しく届いた文書の原本が Vault にあればリンクを作り、[原本を移動・改名したとき](packages/quaderno-sync/README.md#原本を移動改名したとき)は `QUADERNO/` のリンクを直します。
+
 コマンドは `library-sync` で、パスは `Library/本.pdf` のように Vault から指定します。同期記録は Vault の隣の `.<Vault の名前>-sync/` に置かれます。以前の3つの保存先から移るときは、`repository` に新しい保存先を指定し、`collections` の `attachments` と `desks` を外してから、[初回の設定](packages/library-sync/README.md#初回の設定)を行います。以前の保存先は変更されません。
 
 `reading-desk` は library-sync と quaderno-sync の Home Manager モジュールを含みます。それぞれを単独で使う場合は `homeModules.library-sync` と `homeModules.quaderno-sync` を読み込みます。

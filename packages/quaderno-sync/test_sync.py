@@ -2,10 +2,12 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pymupdf
 
 from device import Document
+import exchange
 from exchange import sync
 from inkstate import identity, State
 from inkmerge import Book
@@ -180,7 +182,7 @@ class Sync(unittest.TestCase):
     def test_broken_link(self):
         self.link()
         self.source.unlink()
-        with self.assertRaises(OSError):
+        with self.assertRaises(ValueError):
             self.run_sync(True)
         self.assertIn("1", self.paper.docs)
 
@@ -247,7 +249,6 @@ class Sync(unittest.TestCase):
     def test_interrupted_registration(self):
         self.file.write_bytes(self.base)
         self.paper.create(Path(self.file.name), self.base)
-        from unittest.mock import patch
         with patch.object(self.paper, "write", side_effect=ConnectionError):
             with self.assertRaises(ConnectionError):
                 self.run_sync()
@@ -373,6 +374,234 @@ class Sync(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "同じ文書 ID"):
             self.run_sync()
         self.assertEqual(list(self.paper.docs), ["1"])
+
+    def test_unknown_broken_link(self):
+        self.link()
+        (self.bag / "別冊.pdf").symlink_to("無い.pdf")
+        with self.assertRaisesRegex(ValueError, "リンク先がありません  別冊"):
+            self.run_sync()
+        self.assertEqual(list(self.paper.docs), ["1"])
+
+    def library(self):
+        """A linked original in a searched folder, already synchronized."""
+        self.shelf = self.bag.parent / "Library"
+        self.shelf.mkdir()
+        self.source = self.shelf / "原本.pdf"
+        self.link()
+        self.moved = self.shelf / "数学/改名.pdf"
+        self.moved.parent.mkdir()
+
+    def search(self, remove=False):
+        sync(self.bag, self.cache, self.paper, remove, [self.shelf])
+
+    def assert_held(self, message, remove=False):
+        """The sync stops with the link, the original and the device left as they were."""
+        def snapshot():
+            files = {p: os.readlink(p) if p.is_symlink() else p.read_bytes()
+                     for top in (self.bag, self.shelf) for p in top.rglob("*")
+                     if p.is_symlink() or p.is_file()}
+            return files, self.paper.docs.copy(), self.paper.data.copy()
+        before = snapshot()
+        with self.assertRaisesRegex(ValueError, message):
+            self.search(remove)
+        self.assertEqual(snapshot(), before)
+
+    def test_repair_after_move_keeps_both_inks(self):
+        self.library()
+        self.source.rename(self.moved)
+        self.moved.write_bytes(draw(self.base, "pc", 10))
+        self.paper.write("1", Path("本.pdf"), draw(self.base, "paper", 20))
+        self.search()
+        self.assertEqual(os.readlink(self.file), "../Library/数学/改名.pdf")
+        self.assertEqual(set(Book(self.moved.read_bytes(), "PC").inks), {(0, "pc"), (0, "paper")})
+        self.assertEqual(set(Book(self.paper.read("1"), "端末").inks), {(0, "pc"), (0, "paper")})
+        self.assertFalse(self.source.exists())
+        revision = self.paper.rev
+        self.run_sync()
+        self.assertEqual(self.paper.rev, revision)
+        again = self.moved.rename(self.shelf / "再移動.pdf")
+        self.search()
+        self.assertEqual(self.file.resolve(), again)
+
+    def test_repair_with_device_rename(self):
+        self.library()
+        self.source.rename(self.moved)
+        self.paper.rename(self.paper.docs["1"], Path("研究/端末名.pdf"))
+        self.search()
+        self.assertFalse(os.path.lexists(self.file))
+        self.assertEqual((self.bag / "研究/端末名.pdf").resolve(), self.moved)
+
+    def test_repair_on_second_pc_waits_for_arrival(self):
+        self.library()
+        state = self.cache.parent / "second-state"
+        state.mkdir()
+        shelf = self.cache.parent / "second-library"
+        shelf.mkdir()
+        old = shelf / "原本.pdf"
+        old.write_bytes(self.base)
+        bag = self.cache.parent / "second"
+        sync(bag, state, self.paper, link_roots=[shelf])
+        self.source.rename(self.moved)
+        self.moved.write_bytes(draw(self.base, "A", 10))
+        self.search()
+
+        old.unlink()
+        link = bag / self.file.name
+        text = os.readlink(link)
+        pointer = shelf / "改名.pdf"
+        pointer.write_text("/annex/objects/SHA256E-s1--0.pdf\n")
+        with self.assertRaisesRegex(ValueError, "見つかりません"):
+            sync(bag, state, self.paper, True, [shelf])
+        self.assertEqual(os.readlink(link), text)
+        self.assertEqual(list(self.paper.docs), ["1"])
+
+        pointer.write_bytes(draw(self.base, "B", 20))
+        sync(bag, state, self.paper, link_roots=[shelf])
+        self.assertEqual(link.resolve(), pointer)
+        self.search()
+        for data in (pointer.read_bytes(), self.moved.read_bytes(), self.paper.read("1")):
+            self.assertEqual(set(Book(data, "test").inks), {(0, "A"), (0, "B")})
+
+    def test_hold_repair_without_single_match(self):
+        self.library()
+        self.source.unlink()
+        self.assert_held("見つかりません", True)
+        self.moved.write_bytes(pdf())
+        self.assert_held("見つかりません")
+        self.moved.write_bytes(self.base)
+        extra = self.shelf / "複製.pdf"
+        extra.write_bytes(self.base)
+        self.assert_held("一つに決められません")
+        extra.unlink()
+        placed = self.bag / "手元.pdf"
+        placed.write_bytes(self.base)
+        self.assert_held("一つに決められません")
+        placed.unlink()
+        placed.symlink_to(self.moved)
+        self.assert_held("一つに決められません")
+        placed.unlink()
+        self.search()
+        self.assertEqual(self.file.resolve(), self.moved)
+
+    def test_hold_repair_of_different_body_with_same_id(self):
+        self.library()
+        self.source.rename(self.moved)
+        with pymupdf.open(stream=self.base, filetype="pdf") as doc:
+            doc[0].insert_text((50, 50), "other")
+            self.moved.write_bytes(doc.tobytes())
+        self.assert_held("本文")
+
+    def test_hold_repair_after_device_removal(self):
+        self.library()
+        self.source.rename(self.moved)
+        self.paper.remove(self.paper.docs["1"])
+        self.assert_held("端末の文書", True)
+
+    def test_hold_repair_of_replaced_link(self):
+        self.library()
+        self.source.rename(self.moved)
+        self.file.unlink()
+        self.file.symlink_to("../別の場所.pdf")
+        self.assert_held("リンク先が変わりました")
+
+    def test_held_repair_does_not_stop_other_documents(self):
+        self.library()
+        other = self.bag / "ノート.pdf"
+        other.write_bytes(pdf())
+        self.search()
+        self.source.unlink()
+        other.write_bytes(draw(other.read_bytes(), "pc", 10))
+        with self.assertRaisesRegex(ValueError, "見つかりません"):
+            self.search()
+        key = next(k for k, d in self.paper.docs.items() if d.path == Path("ノート.pdf"))
+        self.assertIn((0, "pc"), Book(self.paper.read(key), "端末").inks)
+
+    def test_keep_link_retargeted_during_device_read(self):
+        self.library()
+        self.source.rename(self.moved)
+        read = self.paper.read
+
+        def retarget(key):
+            self.file.unlink()
+            self.file.symlink_to("../別の場所.pdf")
+            return read(key)
+
+        with patch.object(self.paper, "read", retarget):
+            with self.assertRaisesRegex(ValueError, "リンク先が変わりました"):
+                self.search()
+        self.assertEqual(os.readlink(self.file), "../別の場所.pdf")
+        self.assertEqual(self.moved.read_bytes(), self.base)
+
+    def test_keep_file_placed_during_repair(self):
+        self.library()
+        self.source.rename(self.moved)
+        move = exchange.move
+        original = os.readlink(self.file)
+
+        def replace(source, target, *flag):
+            if target == self.file and os.readlink(self.file) == original:
+                self.file.unlink()
+                self.file.write_bytes(b"mine")
+            move(source, target, *flag)
+
+        with patch.object(exchange, "move", replace):
+            with self.assertRaisesRegex(ValueError, "リンク先が変わりました"):
+                self.search()
+        self.assertEqual(self.file.read_bytes(), b"mine")
+        self.assertEqual(list(self.bag.iterdir()), [self.file])
+
+    def test_resume_repair_from_every_interruption(self):
+        class Crash(BaseException):
+            pass
+
+        def interrupted(stop, after):
+            """Run a sync that dies around its stop-th write; tell whether it died."""
+            count = 0
+
+            def wrap(call):
+                def run(*args, **kwargs):
+                    nonlocal count
+                    count += 1
+                    mine = count
+                    if mine == stop and not after:
+                        raise Crash
+                    result = call(*args, **kwargs)
+                    if mine == stop:
+                        raise Crash
+                    return result
+                return run
+
+            with (patch.object(exchange, "move", wrap(exchange.move)),
+                  patch.object(exchange, "atomic", wrap(exchange.atomic)),
+                  patch.object(Path, "symlink_to", wrap(Path.symlink_to)),
+                  patch.object(Path, "unlink", wrap(Path.unlink))):
+                try:
+                    self.search()
+                except Crash:
+                    return True
+            return False
+
+        self.library()
+        here = self.source
+        stops = 0
+        for after in (False, True):
+            stop = 1
+            while True:
+                here = here.rename(self.shelf / f"{after}-{stop}.pdf")
+                died = interrupted(stop, after)
+                # The original can move again before the next run.
+                here = here.rename(self.shelf / f"{after}-{stop}-again.pdf")
+                self.search()
+                with self.subTest(stop=stop, after=after):
+                    self.assertEqual(self.file.resolve(), here)
+                    self.assertEqual(list(self.bag.iterdir()), [self.file])
+                    self.assertEqual([p.name for p in self.cache.iterdir()], ["state.json"])
+                    self.assertEqual(self.paper.read("1"), self.base)
+                if not died:
+                    break
+                stops += 1
+                stop += 1
+        self.assertGreaterEqual(stops, 18)
 
     def test_wrong_device(self):
         self.link()

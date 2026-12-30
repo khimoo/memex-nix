@@ -2,6 +2,7 @@
 { config, lib, pkgs, ... }:
 let
   memex = config.services.memex;
+  folders = [ "Library" "Desks" "attachments" ];
   guard = {
     Unit.ConditionPathIsDirectory = "${memex.vaultDir}/.git";
     Service.ExecStartPre = "${lib.getExe memex.package} apply-excludes";
@@ -14,9 +15,10 @@ in
 
   config = lib.mkIf (config.services.reading-desk.enable && config.services.reading-desk.inMemex) {
     services.reading-desk.root = memex.vaultDir;
+    services.quaderno-sync.linkRoots = map (dir: "${memex.vaultDir}/${dir}") folders;
     services.library-sync = {
       directory = memex.vaultDir;
-      folders = [ "Library" "Desks" "attachments" ];
+      inherit folders;
       include = [ "Library/**" "attachments/**" ] ++ map (ext: "Desks/**/*.${ext}") [
         "pdf" "png" "jpg" "jpeg" "webp" "gif" "svg" "mp4" "csv"
       ];

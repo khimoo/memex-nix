@@ -117,6 +117,8 @@
             assert builtins.all (entry: entry.assertion) config.assertions;
             assert names config.systemd.user.services == [ "library-backup" "library-sync" ];
             assert names config.systemd.user.timers == [ "library-backup" "library-sync" ];
+            assert config.services.quaderno-sync.linkRoots
+              == map (dir: "/home/test/vault/${dir}") [ "Library" "Desks" "attachments" ];
             pkgs.runCommand "reading-in-memex-tests" {
               nativeBuildInputs = [ pkgs.python3 pkgs.git ];
               READING_SERVICES = pkgs.writeText "services.json" (builtins.toJSON config.systemd.user.services);

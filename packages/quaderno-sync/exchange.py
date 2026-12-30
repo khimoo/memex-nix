@@ -8,14 +8,19 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
+import pymupdf
+
 from device import Document
 import inkstate
+from inkmerge import Book
+
+NOREPLACE, EXCHANGE = 1, 2
 
 
-def move(source, target):
+def move(source, target, flag=NOREPLACE):
     # Linux RENAME_NOREPLACE also protects against files created outside our lock.
     rename = ctypes.CDLL(None, use_errno=True).renameat2
-    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1):
+    if rename(-100, os.fsencode(source), -100, os.fsencode(target), flag):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
 
@@ -50,6 +55,10 @@ def safe(root, path, *, leaf_link=False):
 def inode(path):
     info = path.lstat()
     return [info.st_dev, info.st_ino]
+
+
+def points(file, text):
+    return file.is_symlink() and os.readlink(file) == text
 
 
 def original(file):
@@ -103,6 +112,65 @@ class Exchange:
                                   inode(file), str(target) if file.is_symlink() else None,
                                   sha(remote), inkstate.identity(local))
         self.save()
+
+    def settle(self, link):
+        """Finish or cancel the replacement started by repair, wherever it stopped."""
+        if not link.document:
+            return
+        spare, journal = self.relinking(link)
+        changed = False
+        if journal.exists():
+            path, old, new = json.loads(journal.read_text())
+            file = safe(self.shelf, path, leaf_link=True)
+            if points(file, new) and os.path.lexists(spare):
+                if points(spare, old):
+                    link.target, link.stamp = str(file.resolve()), inode(file)
+                    self.save()
+                else:
+                    move(spare, file, EXCHANGE)
+                    changed = True
+        if spare.is_symlink():
+            spare.unlink()
+        journal.unlink(missing_ok=True)
+        if changed:
+            raise ValueError(f"リンク先が変わりました  {link.path}")
+
+    def relinking(self, link):
+        name = "relink-" + sha(link.document.encode())
+        return self.shelf / ("." + name), self.cache / (name + ".json")
+
+    def repair(self, link, doc, path, sources, placed):
+        """Point a known link at its original after the original was moved."""
+        file = safe(self.shelf, path, leaf_link=True)
+        old = os.readlink(file) if file.is_symlink() else None
+        if old is None or str(file.resolve()) != link.target:
+            raise ValueError("リンク先が変わりました")
+        if not doc or not link.document:
+            raise ValueError("リンク切れの資料と端末の文書の対応を確認できません")
+        candidates = sources.get(link.document, []) + placed.get(link.document, [])
+        if not candidates:
+            raise ValueError("リンク切れの原本が見つかりません")
+        if len(candidates) > 1 or placed.get(link.document):
+            raise ValueError("原本の候補を一つに決められません  " + "、".join(map(str, candidates)))
+        target = candidates[0]
+        local, remote = target.read_bytes(), self.device.read(doc.id)
+        self.device.check(doc)
+        if {inkstate.identity(local), inkstate.identity(remote)} != {link.document}:
+            raise ValueError("原本と端末の文書 ID が一致しません")
+        inkstate.compatible(Book(local, "PC"), Book(remote, "端末"))
+        if os.path.lexists(link.target) or original(target) != target:
+            raise ValueError("同期中に原本が移動されました")
+
+        spare, journal = self.relinking(link)
+        if not points(file, old):
+            raise ValueError("リンク先が変わりました")
+        new = os.path.relpath(target, file.parent)
+        spare.symlink_to(new)
+        atomic(journal, json.dumps([str(path), old, new]).encode(), True)
+        # An exchange keeps whatever was at the path, so an unexpected file can be put back.
+        move(spare, file, EXCHANGE)
+        self.settle(link)
+        print(f"リンクを直しました  {path} → {target}")
 
     def reconcile(self, file, target, doc, local, remote, document=None):
         def write(side, expected, data):
@@ -298,6 +366,7 @@ class Exchange:
 
 def scan(root):
     files = {}
+    broken = set()
     targets = set()
     for here, dirs, names in root.walk(on_error=raise_walk_error):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -307,16 +376,34 @@ def scan(root):
             if name.startswith(".") or not name.lower().endswith(".pdf"):
                 continue
             file = here / name
-            target = original(file)
+            try:
+                target = original(file)
+            except FileNotFoundError:
+                if not file.is_symlink():
+                    raise
+                broken.add(file.relative_to(root))
+                files[file.relative_to(root)] = inode(file)
+                continue
             if target in targets or (file.is_symlink() and target.is_relative_to(root)):
                 raise ValueError(f"同じ資料を複数配置できません  {file}")
             targets.add(target)
             files[file.relative_to(root)] = inode(file)
-    return files
+    return files, broken
+
+
+def document_id(path):
+    path.open("rb").close()
+    try:
+        return inkstate.file_identity(path)
+    except pymupdf.FileDataError:
+        # Not a PDF, such as a git-annex pointer whose content has not arrived.
+        return None
+    except ValueError as error:
+        raise ValueError(f"{path}  {error}") from error
 
 
 def find_sources(roots, wanted, shelf, cache):
-    result = {}
+    result = defaultdict(list)
     if not wanted:
         return result
     for root in roots:
@@ -332,22 +419,36 @@ def find_sources(roots, wanted, shelf, cache):
                     continue
                 if not path.is_file():
                     continue
-                document = inkstate.file_identity(path)
-                if document in wanted:
-                    if document in result and result[document] != path:
-                        raise ValueError(f"原本の候補が複数あります  {result[document]}、{path}")
-                    result[document] = path
+                document = document_id(path)
+                if document in wanted and path not in result[document]:
+                    result[document].append(path)
     return result
 
 
 def sync(root, cache, device, remove=False, link_roots=()):
     session = Exchange(root, cache, device)
     docs = device.inventory()
-    files = scan(root)
+    for link in session.links.values():
+        session.settle(link)
+    files, broken = scan(root)
+    repairs = set()
+    for path in broken:
+        links = [link for link in session.links.values()
+                 if Path(link.path) == path or link.stamp == files[path]]
+        if not links:
+            raise ValueError(f"リンク先がありません  {path}")
+        repairs.update(link.document for link in links if link.document)
     ids, copies = session.identify(docs, files)
     wanted = {ids[k] for k, doc in docs.items()
               if k in ids and k not in session.links and k not in copies and doc.path not in files}
-    sources = find_sources(link_roots, wanted, root, cache)
+    sources = find_sources(link_roots, wanted | repairs, root, cache)
+    for document in wanted:
+        if len(sources[document]) > 1:
+            raise ValueError("原本の候補が複数あります  " + "、".join(map(str, sources[document])))
+    placed = defaultdict(list)
+    if repairs:
+        for path in files.keys() - broken:
+            placed[document_id(root / path)].append(root / path)
     errors = []
     reserved = {Path(v.path) for v in session.links.values()}
     remote_paths = {doc.path: doc.id for doc in docs.values()}
@@ -369,6 +470,8 @@ def sync(root, cache, device, remove=False, link_roots=()):
                 raise ValueError("端末の文書 ID が変わりました")
             if path and path != old and remote_paths.get(path, key) != key:
                 raise ValueError("端末の移動先が使用中です")
+            if path in broken:
+                session.repair(link, doc, path, sources, placed)
             session.update(key, link, doc, path, remove)
         except (ValueError, KeyError, OSError) as error:
             errors.append(f"{old}  {error}")
@@ -385,7 +488,7 @@ def sync(root, cache, device, remove=False, link_roots=()):
             if document in occupied:
                 raise ValueError(f"同じ文書 ID の資料があります  {occupied[document]}、{path}")
             occupied[document] = path
-        additions[path] = (doc, document, source, sources.get(document))
+        additions[path] = (doc, document, source, next(iter(sources[document]), None))
     for path, args in additions.items():
         session.add(path, *args)
     print(f"同期済み  {len(session.links)}件")
