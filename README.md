@@ -2,6 +2,8 @@
 
 Obsidian の Vault を作成し、ノートと添付ファイルを管理します。既定の保存先は `~/memex` です。
 
+PDF を読んだり手書きを共有したりする場合は、[読書環境のツール](#読書環境のツール)を参照してください。旧 reading の後継ツールはこのリポジトリの `packages/` で開発しています。
+
 ## コマンドだけで使う
 
 ```sh
@@ -30,16 +32,6 @@ flake の inputs に `memex-nix.url = "github:khimoo/memex-nix";` を追加し�
 
 骨格をリンクする場合は `skeletonLinkSource` に骨格ディレクトリの絶対パスを指定します。適用時に既存のファイルを残し、足りない静的ファイルだけをリンクします。新規作成時の `.obsidian/` と Git 用のファイルはコピーします。
 
-## 添付ファイルの同期
-
-Home Manager では `services.memex.sync.enable = true;` を追加します。単体の CLI では最初から利用できます。
-
-1. `memex setup` で rclone の接続と git-annex の保存先を設定します。既定は `gdrive:memex-annex` です。
-2. `memex status` で手元の変更と git-annex の設定を確認します。ネットワークへの接続は確認しません。
-3. `memex sync` で添付ファイルを同期します。対象は Vault の `.gitattributes` の `annex.largefiles` で指定します。ノート本文の commit、pull、push は Git または Obsidian で行います。
-
-`services.memex.sync.autoSync = true;` を追加すると、Git の HEAD の変更時と定期的に同期します。既定の間隔は15分です。Linux では systemd のユーザーサービス、macOS では launchd を使います。
-
 ## 読書環境のツール
 
 `packages/` に3つのツールを収めています。使い方は各 README を参照してください。対応する環境は x86_64-linux です。
@@ -53,6 +45,8 @@ Home Manager では `services.memex.sync.enable = true;` を追加します。�
 ```sh
 nix run github:khimoo/memex-nix#book-map
 ```
+
+Book Map で作業フォルダを選び、PDF をドロップします。机に保存するのは配置と参照先です。共有したい原本は [library-sync の対象](packages/library-sync/README.md)に置き、端末で読みたい PDF だけを [QUADERNO にリンク](packages/quaderno-sync/README.md#既存の原本にリンクする)します。
 
 各ディレクトリは単独の flake です。`packages/<名前>` で `nix build` と `nix flake check` を実行できます。各ツールの nixpkgs を更新したら、ルートでも `nix flake update <名前>` を実行します。
 
@@ -115,3 +109,15 @@ Git 履歴、未コミットの編集、無視ファイル、手元にある添�
 ## 別のツールが管理するフォルダ
 
 `services.memex.excludePaths = [ "Books" ".Books-cache" ];` のように Vault 直下のディレクトリ名を指定すると、`memex backup` がそのディレクトリを省き、Home Manager 適用時と初期化・clone 時に Git のローカル除外規則を追加します。別の方法で clone した場合は `memex apply-excludes` を実行します。追跡済みのファイルがある場合は処理を止めます。設定を外しても誤って Git に追加されないよう、既存の `.git/info/exclude` の規則は削除しません。
+
+## git-annex を使っている Vault の添付同期
+
+以下は git-annex を選んだ場合の手順です。上の `inMemex` 構成では `attachments/` も library-sync が扱うため、この設定は不要です。
+
+Home Manager では `services.memex.sync.enable = true;` を追加します。単体の CLI では最初から利用できます。
+
+1. `memex setup` で rclone の接続と git-annex の保存先を設定します。既定は `gdrive:memex-annex` です。
+2. `memex status` で手元の変更と git-annex の設定を確認します。ネットワークへの接続は確認しません。
+3. `memex sync` で添付ファイルを同期します。対象は Vault の `.gitattributes` の `annex.largefiles` で指定します。ノート本文の commit、pull、push は Git または Obsidian で行います。
+
+`services.memex.sync.autoSync = true;` を追加すると、Git の HEAD の変更時と定期的に同期します。既定の間隔は15分です。Linux では systemd のユーザーサービス、macOS では launchd を使います。
