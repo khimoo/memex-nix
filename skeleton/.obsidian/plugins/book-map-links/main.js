@@ -1,10 +1,13 @@
 const { Notice, Plugin, normalizePath } = require('obsidian');
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const DESKS = 'Desks';
 const ENDING = '.bookmap.json';
+// The handwriting on PDFs. Each PC writes its own files there (packages/book-map/src/notebook.rs).
+const NOTEBOOKS = `${DESKS}/.bookmap`;
 const QUIET_MS = 300;
 
 // The path rules of Book Map (packages/book-map/src/desk.rs): it opens no hidden names.
@@ -57,12 +60,27 @@ function follow(bytes, file, renames, realPath) {
   return changed ? Buffer.from(JSON.stringify(layout, null, 2)) : null;
 }
 
-/** Replaces `file` in one step. Returns false if it no longer holds `expected`. */
+/** Parses the paths where one writer saw a PDF, each with a number. */
+function parsePaths(bytes) {
+  let about;
+  try {
+    about = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw new InvalidDesk('JSON を読めません');
+  }
+  if (!Object.values(about?.paths ?? [null]).every(Number.isSafeInteger)) {
+    throw new InvalidDesk('手書きの記録の形式が違います');
+  }
+  return about;
+}
+
+/** Replaces `file` in one step. Returns false if it no longer holds `expected`, or null for no file. */
 function replace(file, expected, bytes) {
   const tmp = path.join(path.dirname(file), `.bookmap-${crypto.randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(tmp, bytes, { flag: 'wx', flush: true, mode: fs.statSync(file).mode });
-    if (!fs.readFileSync(file).equals(expected)) return false;
+    const mode = expected ? fs.statSync(file).mode : undefined;
+    fs.writeFileSync(tmp, bytes, { flag: 'wx', flush: true, mode });
+    if (expected ? !fs.readFileSync(file).equals(expected) : fs.existsSync(file)) return false;
     fs.renameSync(tmp, file);
     return true;
   } finally {
@@ -109,14 +127,53 @@ module.exports = class BookMapLinks extends Plugin {
       if (!files.every((file) => fs.existsSync(this.full(file))) && ++missing < 3) continue;
       const renames = this.pending;
       this.pending = [];
-      for (const file of files) {
+      const attempt = (file, f) => {
         try {
-          this.updateDesk(file, renames);
+          f();
         } catch (e) {
           this.report(file, e);
         }
-      }
+      };
+      for (const file of files) attempt(file, () => this.updateDesk(file, renames));
+      attempt(NOTEBOOKS, () => {
+        if (!fs.existsSync(this.full(NOTEBOOKS))) return;
+        for (const notebook of fs.readdirSync(this.full(NOTEBOOKS))) {
+          const folder = `${NOTEBOOKS}/${notebook}`;
+          attempt(folder, () => this.updateNotebook(folder, renames));
+        }
+      });
     }
+  }
+
+  /** Notes the new path of the PDF that a notebook belongs to. */
+  updateNotebook(folder, renames) {
+    const names = fs.readdirSync(this.full(folder)).filter((name) => /^about-.*\.json$/.test(name));
+    const files = new Map(names.map((name) => [name, fs.readFileSync(this.full(`${folder}/${name}`))]));
+    const paths = [...files.values()].flatMap((bytes) => Object.entries(parsePaths(bytes).paths));
+    // Book Map takes the path with the highest number, too, and then the last one.
+    const [from, count] = paths.reduce((a, b) => (b[1] > a[1] || (b[1] === a[1] && b[0] > a[0]) ? b : a), ['', 0]);
+    const target = after(renames, normalizePath(from));
+    if (!from || target === normalizePath(from) || !visible(target)) return;
+    const own = `about-${this.writer()}.json`;
+    const before = files.get(own) ?? null;
+    const about = before ? parsePaths(before) : { paths: {} };
+    about.paths[this.realPath(target)] = count + 1;
+    const bytes = Buffer.from(JSON.stringify(about, null, 2));
+    if (!replace(this.full(`${folder}/${own}`), before, bytes)) {
+      throw new Error('ほかのアプリが手書きの記録を書き換えています');
+    }
+  }
+
+  /** The name of this PC and Vault, so that no other PC writes the same file. */
+  writer() {
+    let machine = os.hostname();
+    try {
+      machine = fs.readFileSync('/etc/machine-id', 'utf8').trim();
+    } catch {
+      // Not every system has one.
+    }
+    const name = `${machine}\n${this.full('')}\nobsidian`;
+    return crypto.createHash('sha256').update(name).digest('hex').slice(0, 16);
   }
 
   updateDesk(file, renames) {
@@ -174,6 +231,6 @@ module.exports = class BookMapLinks extends Plugin {
       if (this.reported.has(file)) return;
       this.reported.add(file);
     }
-    new Notice(`Book Map の机を更新できませんでした: ${file}\n${error.message}`, 0);
+    new Notice(`Book Map の記録を更新できませんでした: ${file}\n${error.message}`, 0);
   }
 };

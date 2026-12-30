@@ -6,6 +6,8 @@ fn main() {
         .unwrap();
     cc::Build::new()
         .opt_level(2)
+        // MuPDF calls the devices with more than each function needs.
+        .flag("-Wno-unused-parameter")
         .includes(lib.include_paths)
         .file("src/pdf.c")
         .compile("pages");

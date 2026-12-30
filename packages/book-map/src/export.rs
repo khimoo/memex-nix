@@ -1,10 +1,8 @@
-use crate::{ink::Ink, pdf};
+use crate::{ink::Stroke, pdf};
 use gtk::{gio, glib, prelude::*};
 use std::{
-    cell::RefCell,
     ffi::CString,
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
 fn profile() -> Result<CString, String> {
@@ -34,14 +32,9 @@ impl Source {
             path,
         })
     }
-    fn save(
-        &self,
-        dest: &Path,
-        ink: &[crate::ink::Stroke],
-        device: bool,
-    ) -> Result<(), String> {
+    fn save(&self, dest: &Path, ink: &[(i32, Stroke)], device: bool) -> Result<(), String> {
         if self.path.metadata().and_then(|m| m.modified()).ok() != Some(self.modified) {
-            return Err("元のPDFが更新されました。開き直してください。".into());
+            return Err("元のPDFが更新されました。もう一度書き出してください。".into());
         }
         pdf::export(
             &self.path,
@@ -52,52 +45,11 @@ impl Source {
     }
 }
 
-pub fn attach(
-    button: &gtk::Button,
+pub async fn choose(
     window: &gtk::ApplicationWindow,
-    ink: Rc<RefCell<Ink>>,
-    source: Source,
-) {
-    button.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |button| {
-            let ink = ink.clone();
-            let source = source.clone();
-            let hold = window.application().unwrap().hold();
-            button.set_sensitive(false);
-            let button = button.clone();
-            glib::spawn_future_local(async move {
-                let _hold = hold;
-                let result = choose(&window, ink, source).await;
-                button.set_sensitive(true);
-                if let Err(reason) = result {
-                    gtk::AlertDialog::builder()
-                        .message("書き出せませんでした")
-                        .detail(reason)
-                        .build()
-                        .show(Some(&window));
-                }
-            });
-        }
-    ));
-}
-
-async fn choose(
-    window: &gtk::ApplicationWindow,
-    ink: Rc<RefCell<Ink>>,
+    strokes: Vec<(i32, Stroke)>,
     source: Source,
 ) -> Result<(), String> {
-    let strokes: Vec<_> = ink
-        .borrow()
-        .strokes
-        .iter()
-        .filter(|s| s.pdf.is_some())
-        .cloned()
-        .collect();
-    if strokes.is_empty() {
-        return Err("下の「PDF」を選んでページに書き込んでください。".into());
-    }
     let choice = gtk::AlertDialog::builder()
         .message("注釈を含めて別のPDFに書き出します")
         .detail("QUADERNO用には端末IDが入ります。ノートの線は含めず、非表示の注釈も含めます。")

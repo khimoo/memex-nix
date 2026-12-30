@@ -1,7 +1,7 @@
 use crate::annotations::{self, Annotation, Id};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     path::Path,
     sync::Arc,
     sync::mpsc,
@@ -18,12 +18,72 @@ unsafe extern "C" {
         visit: unsafe extern "C" fn(*mut c_void, *const c_char, i32, f32, f32, f32, f32) -> i32,
         point: unsafe extern "C" fn(*mut c_void, i32, f32, f32),
     ) -> i32;
+    fn book_fingerprint(book: *mut c_void, page: i32, hash: *mut u8, blank: *mut i32) -> i32;
+    fn book_inks(
+        book: *mut c_void,
+        page: i32,
+        state: *mut c_void,
+        found: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ) -> i32;
+    fn book_sync_state(
+        book: *mut c_void,
+        state: *mut c_void,
+        found: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ) -> i32;
     fn book_render(book: *mut c_void, x: i32, y: i32, w: i32, h: i32, s: f32, buf: *mut u8) -> i32;
 }
-struct Book(*mut c_void);
+type Texts = Vec<String>;
+unsafe extern "C" fn collect(state: *mut c_void, text: *const c_char) {
+    let texts = unsafe { &mut *state.cast::<Texts>() };
+    texts.push(unsafe { CStr::from_ptr(text) }.to_string_lossy().into());
+}
+
+pub struct Book {
+    ptr: *mut c_void,
+    pub pages: i32,
+}
 impl Drop for Book {
     fn drop(&mut self) {
-        unsafe { book_close(self.0) }
+        unsafe { book_close(self.ptr) }
+    }
+}
+impl Book {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        let mut pages = 0;
+        let ptr = unsafe { book_open(file.as_ptr(), &mut pages) };
+        if ptr.is_null() {
+            return Err("PDFを開けませんでした。".into());
+        }
+        Ok(Self { ptr, pages })
+    }
+    /// What a page looks like without its annotations, and whether it is blank.
+    pub fn fingerprint(&self, page: i32) -> Result<([u8; 32], bool), String> {
+        let (mut hash, mut blank) = ([0; 32], 0);
+        match unsafe { book_fingerprint(self.ptr, page, hash.as_mut_ptr(), &mut blank) } {
+            0 => Err(format!("{}ページ目を読み取れませんでした。", page + 1)),
+            _ => Ok((hash, blank != 0)),
+        }
+    }
+    /// The handwriting that the PDF itself has on a page.
+    pub fn inks(&self, page: i32) -> Result<Vec<String>, String> {
+        let mut texts = Texts::new();
+        let state = (&raw mut texts).cast();
+        match unsafe { book_inks(self.ptr, page, state, collect) } {
+            0 => Err(format!(
+                "{}ページ目の注釈を読み取れませんでした。",
+                page + 1
+            )),
+            _ => Ok(texts),
+        }
+    }
+    /// The JSON that quaderno-sync keeps in the PDF.
+    pub fn sync_state(&self) -> Result<Option<String>, String> {
+        let mut texts = Texts::new();
+        match unsafe { book_sync_state(self.ptr, (&raw mut texts).cast(), collect) } {
+            0 => Err("PDFの同期情報を読み取れませんでした。".into()),
+            _ => Ok(texts.pop()),
+        }
     }
 }
 
@@ -66,18 +126,13 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        let path = path.to_owned();
         let (jobs, requests) = mpsc::channel::<Batch>();
         let (send, results) = mpsc::sync_channel(12);
         let (ready, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut count = 0;
-            let ptr = unsafe { book_open(file.as_ptr(), &mut count) };
-            if ptr.is_null() {
-                return;
-            }
-            let book = Book(ptr);
-            if ready.send(count).is_err() {
+            let Ok(book) = Book::open(&path) else { return };
+            if ready.send(book.pages).is_err() {
                 return;
             }
             let mut loaded = None;
@@ -109,7 +164,7 @@ impl Renderer {
                     };
                     if unsafe {
                         book_load(
-                            book.0,
+                            book.ptr,
                             tile.page,
                             bounds.as_mut_ptr(),
                             (&mut index as *mut annotations::Index).cast(),
@@ -138,7 +193,7 @@ impl Renderer {
                 let mut pixels = vec![255; (w * h * 3) as usize];
                 let ok = unsafe {
                     book_render(
-                        book.0,
+                        book.ptr,
                         tile.x,
                         tile.y,
                         w,
@@ -194,29 +249,24 @@ unsafe extern "C" {
 pub fn export(
     source: &Path,
     dest: &Path,
-    strokes: &[crate::ink::Stroke],
+    strokes: &[(i32, crate::ink::Stroke)],
     custom: Option<CString>,
 ) -> Result<(), String> {
     if dest.exists() {
         return Err("同名のファイルがあります。別の名前を指定してください。".into());
     }
-    let file = CString::new(source.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    let mut count = 0;
-    let ptr = unsafe { book_open(file.as_ptr(), &mut count) };
-    if ptr.is_null() {
-        return Err("元のPDFを開けませんでした。".into());
-    }
-    let book = Book(ptr);
-    for stroke in strokes {
+    let book = Book::open(source)?;
+    for (page, stroke) in strokes {
         let Some(t) = &stroke.pdf else { continue };
         let nm = CString::new(t.id.as_str()).map_err(|e| e.to_string())?;
         let [x0, y0, _, _] = t.bounds;
+        let (left, top, scale) = t.frame();
         let mut points: Vec<_> = stroke
             .points
             .iter()
             .map(|&(x, y, _)| Point {
-                x: x0 + ((x - t.left) / t.scale) as f32,
-                y: y0 + ((y - t.top) / t.scale) as f32,
+                x: x0 + ((x - left) / scale) as f32,
+                y: y0 + ((y - top) / scale) as f32,
             })
             .collect();
         if points.len() == 1 {
@@ -229,8 +279,8 @@ pub fn export(
         if n == 0
             || unsafe {
                 book_add_ink(
-                    book.0,
-                    t.page,
+                    book.ptr,
+                    *page,
                     nm.as_ptr(),
                     custom.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                     points.as_ptr(),
@@ -240,14 +290,14 @@ pub fn export(
         {
             return Err(format!(
                 "{}ページ目に注釈を追加できませんでした。",
-                t.page + 1
+                page + 1
             ));
         }
     }
     let tmp = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))
         .map_err(|e| e.to_string())?;
     let out = CString::new(tmp.path().as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    if unsafe { book_save(book.0, out.as_ptr()) } == 0 {
+    if unsafe { book_save(book.ptr, out.as_ptr()) } == 0 {
         return Err("PDFを保存できませんでした。暗号化されたPDFには対応していません。".into());
     }
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;

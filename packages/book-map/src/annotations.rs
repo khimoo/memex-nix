@@ -1,15 +1,14 @@
-use crate::map::Map;
-use serde::{Deserialize, Serialize};
+use crate::{pages::Pages, view::Rect};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, c_char, c_void},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Id {
     pub page: i32,
-    name: String,
-    occurrence: usize,
+    pub name: String,
+    pub occurrence: usize,
 }
 
 pub struct Annotation {
@@ -100,48 +99,23 @@ impl Annotation {
         (nearest <= tolerance).then_some(nearest)
     }
 }
-impl Map {
-    pub fn annotation_at(&self, x: f64, y: f64) -> Option<Id> {
-        let (wx, wy) = self.view.world(x, y);
-        let page = self.page_at_world(wx, wy)?;
-        let (px, py, _, _) = self.page_rect(page);
+impl Pages {
+    /// The annotation of the PDF at a point of a page.
+    pub fn annotation_at(&self, page: i32, x: f64, y: f64, z: f64) -> Option<Id> {
         self.pdf
             .annotations
             .get(&page)?
             .iter()
             .rev()
-            .filter_map(|a| {
-                a.distance(wx - px, wy - py, (6. / self.view.z).max(2.))
-                    .map(|d| (a, d))
-            })
+            .filter_map(|a| a.distance(x, y, (6. / z).max(2.)).map(|d| (a, d)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(a, _)| a.id.clone())
     }
 
-    pub fn outline(&self, c: &gtk::cairo::Context, id: &Id) {
-        let Some(a) = self
-            .pdf
-            .annotations
-            .get(&id.page)
-            .and_then(|items| items.iter().find(|a| a.id == *id))
-        else {
-            return;
-        };
-        let (px, py, _, _) = self.page_rect(id.page);
-        let [l, t, r, b] = a.bounds;
-        let v = self.view;
-        let _ = c.save();
-        c.rectangle(
-            v.x + (px + l) * v.z - 3.,
-            v.y + (py + t) * v.z - 3.,
-            (r - l) * v.z + 6.,
-            (b - t) * v.z + 6.,
-        );
-        c.set_source_rgba(0.16, 0.52, 0.95, 0.14);
-        let _ = c.fill_preserve();
-        c.set_source_rgb(0.16, 0.52, 0.95);
-        c.set_line_width(1.5);
-        let _ = c.stroke();
-        let _ = c.restore();
+    /// Where an annotation is on its page.
+    pub fn annotation(&self, id: &Id) -> Option<Rect> {
+        let items = self.pdf.annotations.get(&id.page)?;
+        let [l, t, r, b] = items.iter().find(|a| a.id == *id)?.bounds;
+        Some(Rect::new(l, t, r - l, b - t))
     }
 }

@@ -46,7 +46,7 @@ flake の inputs に `memex-nix.url = "github:khimoo/memex-nix";` を追加し�
 nix run github:khimoo/memex-nix#book-map
 ```
 
-Book Map で作業フォルダを選び、PDF をドロップします。机に保存するのは配置と参照先です。共有したい原本は [library-sync の対象](packages/library-sync/README.md)に置き、端末で読みたい PDF だけを [QUADERNO にリンク](packages/quaderno-sync/README.md#既存の原本にリンクする)します。
+Book Map で作業フォルダを選び、PDF をドロップします。机に保存するのは配置と参照先で、PDF への手書きは `Desks/.bookmap/` に入ります。どちらも Git で共有します。共有したい原本は [library-sync の対象](packages/library-sync/README.md)に置き、端末で読みたい PDF だけを [QUADERNO にリンク](packages/quaderno-sync/README.md#既存の原本にリンクする)します。
 
 各ディレクトリは単独の flake です。`packages/<名前>` で `nix build` と `nix flake check` を実行できます。各ツールの nixpkgs を更新したら、ルートでも `nix flake update <名前>` を実行します。
 
@@ -84,7 +84,7 @@ Home Manager では `homeModules.reading-desk` が library-sync と quaderno-syn
 
 ### Book Map の机を資料の移動に追従させる
 
-Obsidian のプラグイン Book Map Links は、Obsidian で資料やフォルダを移動・改名したときに、[机の配置が指す場所を直します](packages/book-map/README.md#obsidian-で資料を移動改名する)。新しく作る Vault には骨格と一緒に入ります。既存の Vault には次の手順で入れます。
+Obsidian のプラグイン Book Map Links は、Obsidian で資料やフォルダを移動・改名したときに、[机の配置と、PDF への手書きが指す場所を直します](packages/book-map/README.md#obsidian-で資料を移動改名する)。新しく作る Vault には骨格と一緒に入ります。既存の Vault には次の手順で入れます。
 
 ```sh
 vault=~/memex

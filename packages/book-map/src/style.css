@@ -1,0 +1,113 @@
+window.book-map-window {
+    background-color: #1a1d23;
+}
+
+.floating-surface {
+    background-color: rgba(20, 23, 29, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 13px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.28);
+    transition: opacity 200ms ease;
+}
+
+.floating-surface.drawing-active {
+    opacity: 0.15;
+}
+
+.doc-pill {
+    min-height: 30px;
+    padding: 4px 13px;
+}
+
+.doc-title {
+    color: rgba(244, 246, 250, 0.92);
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.dock {
+    padding: 4px 5px;
+}
+
+.dock-sep {
+    background-color: rgba(255, 255, 255, 0.11);
+    min-width: 1px;
+    min-height: 18px;
+    margin-top: 5px;
+    margin-bottom: 5px;
+    margin-left: 4px;
+    margin-right: 4px;
+}
+
+.mode-track {
+    background-color: rgba(255, 255, 255, 0.055);
+    border-radius: 9px;
+    padding: 2px;
+}
+
+button.hud-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    min-width: 32px;
+    min-height: 30px;
+    padding: 0 6px;
+    color: rgba(236, 240, 246, 0.80);
+    transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+button.hud-btn:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.98);
+}
+
+button.hud-btn:active {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+button.hud-btn:disabled {
+    opacity: 0.34;
+    background: transparent;
+}
+
+button.hud-btn.mode-btn {
+    min-width: 34px;
+    min-height: 28px;
+    border-radius: 7px;
+}
+
+button.hud-btn.mode-active {
+    background-color: rgba(255, 255, 255, 0.15);
+    color: rgba(255, 255, 255, 0.98);
+}
+
+button.hud-btn.pen-active {
+    background-color: rgba(240, 51, 23, 0.24);
+    color: #ff7a64;
+    box-shadow: inset 0 0 0 1px rgba(240, 51, 23, 0.45);
+}
+
+button.hud-btn.pen-active:hover {
+    background-color: rgba(240, 51, 23, 0.32);
+    color: #ff917e;
+}
+
+button.hud-btn.stylus-live {
+    background-color: rgba(240, 51, 23, 0.28);
+    color: #ff8b76;
+    box-shadow: inset 0 0 0 1px rgba(240, 51, 23, 0.52);
+}
+
+button.hud-btn.zoom-readout {
+    min-width: 48px;
+    padding: 0 7px;
+    font-size: 12px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: rgba(236, 240, 246, 0.86);
+}
+
+.minimap-card {
+    padding: 0;
+}

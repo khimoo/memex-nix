@@ -254,3 +254,48 @@ test('a vault without Desks is quiet', async () => {
   await settle();
   assert.deepEqual(notices, []);
 });
+
+const about = (id, writer) => `Desks/.bookmap/${id}/about-${writer}.json`;
+const paths = (paths, rest) => JSON.stringify({ paths, ...rest }, null, 2);
+/** The files that the plugin wrote for a notebook. */
+const own = (id) => fs.readdirSync(abs(`Desks/.bookmap/${id}`))
+  .filter((n) => n.startsWith('about-') && !['about-a.json', 'about-b.json'].includes(n));
+
+test('the handwriting on a PDF follows its latest path in a file of its own', async () => {
+  const a = paths({ 'Library/本/本.pdf': 3, 'Library/古い.pdf': 1 }, { layouts: ['x'] });
+  const b = paths({ 'Library/古い.pdf': 2 });
+  write(about('n1', 'a'), a);
+  write(about('n1', 'b'), b);
+  write(about('n2', 'a'), paths({ 'attachments/図.pdf': 1 }));
+  write('Desks/.bookmap/layouts/x.json', '["1"]');
+  rename('Library/本', 'Library/数学');
+  await settle();
+  const [file] = own('n1');
+  assert.deepEqual(JSON.parse(read(`Desks/.bookmap/n1/${file}`)), { paths: { 'Library/数学/本.pdf': 4 } });
+  rename('Library/数学/本.pdf', 'Library/数学/線形.pdf');
+  await settle();
+  assert.deepEqual(own('n1'), [file]);
+  assert.deepEqual(JSON.parse(read(`Desks/.bookmap/n1/${file}`)).paths,
+    { 'Library/数学/本.pdf': 4, 'Library/数学/線形.pdf': 5 });
+  assert.deepEqual([read(about('n1', 'a')), read(about('n1', 'b'))], [a, b]);
+  // The PDF left the old path before, and the other notebook did not move at all.
+  write('Library/古い.pdf');
+  rename('Library/古い.pdf', 'Library/新.pdf');
+  await settle();
+  assert.equal(Object.keys(JSON.parse(read(`Desks/.bookmap/n1/${file}`)).paths).length, 2);
+  assert.deepEqual(own('n2'), []);
+  assert.deepEqual(notices, []);
+});
+
+test('an unreadable notebook is reported and does not stop the others', async () => {
+  write(about('n1', 'a'), '<<<<<<< HEAD');
+  write(about('n2', 'a'), paths({ 'Library/本/本.pdf': 1 }));
+  write(A, layout(root_('Library/本/本.pdf')));
+  rename('Library/本/本.pdf', 'Library/本/新.pdf');
+  await settle();
+  assert.equal(read(about('n1', 'a')), '<<<<<<< HEAD');
+  assert.equal(own('n2').length, 1);
+  assert.equal(read(A), layout(root_('Library/本/新.pdf')));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].includes('Desks/.bookmap/n1'));
+});

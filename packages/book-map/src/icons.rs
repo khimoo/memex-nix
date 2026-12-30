@@ -1,4 +1,5 @@
-use gtk::{cairo, prelude::*};
+use crate::view::Rect;
+use gtk::{cairo, gdk, prelude::*};
 use std::{cell::Cell, f64::consts::PI, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8,13 +9,15 @@ pub enum IconKind {
     Pen,
     Undo,
     Redo,
-    ClearInk,
     ZoomOut,
     ZoomIn,
     Overview,
     FullscreenEnter,
     FullscreenExit,
-    Warn,
+    Add,
+    Previous,
+    Next,
+    Close,
 }
 
 /// Creates a crisp, theme-independent vector icon widget drawn via Cairo.
@@ -29,95 +32,83 @@ pub fn icon_widget(kind: IconKind, size: i32) -> (gtk::DrawingArea, Rc<Cell<Icon
 
     let state_draw = state.clone();
     area.set_draw_func(move |w, cr, width, height| {
-        let color = w.color();
-        let s = width.min(height) as f64;
-        let _ = cr.save();
-        cr.translate((width as f64 - s) / 2.0, (height as f64 - s) / 2.0);
-        cr.scale(s / 20.0, s / 20.0);
-        cr.set_source_rgba(
-            color.red() as f64,
-            color.green() as f64,
-            color.blue() as f64,
-            color.alpha() as f64,
-        );
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-        cr.set_line_width(1.65);
-
-        match state_draw.get() {
-            IconKind::Export => {
-                cr.move_to(10., 2.);
-                cr.line_to(10., 13.);
-                cr.move_to(6., 9.);
-                cr.line_to(10., 13.);
-                cr.line_to(14., 9.);
-                cr.move_to(3., 12.);
-                cr.line_to(3., 17.);
-                cr.line_to(17., 17.);
-                cr.line_to(17., 12.);
-                let _ = cr.stroke();
-            }
-            IconKind::Hand => draw_hand(cr),
-            IconKind::Pen => draw_pen(cr, color.alpha() as f64),
-            IconKind::Undo => draw_undo(cr),
-            IconKind::Redo => draw_redo(cr),
-            IconKind::ClearInk => draw_clear_ink(cr),
-            IconKind::ZoomOut => draw_zoom_out(cr),
-            IconKind::ZoomIn => draw_zoom_in(cr),
-            IconKind::Overview => draw_overview(cr),
-            IconKind::FullscreenEnter => draw_fullscreen_enter(cr),
-            IconKind::FullscreenExit => draw_fullscreen_exit(cr),
-            IconKind::Warn => draw_warn(cr),
-        }
-        let _ = cr.restore();
+        let area = Rect::new(0., 0., width as f64, height as f64);
+        draw_icon(cr, state_draw.get(), area, w.color());
     });
 
     (area, state)
 }
 
-/// Theme-independent crisp rotating arc indicator for background tile rendering.
-pub fn spinner_widget(size: i32) -> (gtk::DrawingArea, Rc<Cell<f64>>) {
-    let phase = Rc::new(Cell::new(0.0_f64));
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_halign(gtk::Align::Center);
-    area.set_valign(gtk::Align::Center);
-    area.set_visible(false);
+/// Draws an icon in the middle of `area`.
+pub fn draw_icon(cr: &cairo::Context, kind: IconKind, area: Rect, color: gdk::RGBA) {
+    let s = area.w.min(area.h);
+    let _ = cr.save();
+    cr.translate(area.x + (area.w - s) / 2.0, area.y + (area.h - s) / 2.0);
+    cr.scale(s / 20.0, s / 20.0);
+    cr.set_source_rgba(
+        color.red() as f64,
+        color.green() as f64,
+        color.blue() as f64,
+        color.alpha() as f64,
+    );
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_width(1.65);
 
-    let phase_draw = phase.clone();
-    area.set_draw_func(move |w, cr, width, height| {
-        let color = w.color();
-        let cx = width as f64 / 2.0;
-        let cy = height as f64 / 2.0;
-        let r = (width.min(height) as f64 / 2.0) - 1.5;
-        if r <= 1.0 {
-            return;
+    match kind {
+        IconKind::Export => {
+            cr.move_to(10., 2.);
+            cr.line_to(10., 13.);
+            cr.move_to(6., 9.);
+            cr.line_to(10., 13.);
+            cr.line_to(14., 9.);
+            cr.move_to(3., 12.);
+            cr.line_to(3., 17.);
+            cr.line_to(17., 17.);
+            cr.line_to(17., 12.);
+            let _ = cr.stroke();
         }
-        cr.set_line_width(1.6);
-        cr.set_line_cap(cairo::LineCap::Round);
-        // Subtle track ring
-        cr.set_source_rgba(
-            color.red() as f64,
-            color.green() as f64,
-            color.blue() as f64,
-            color.alpha() as f64 * 0.24,
-        );
-        cr.arc(cx, cy, r, 0.0, 2.0 * PI);
-        let _ = cr.stroke();
-        // Active rotating arc
-        let a0 = phase_draw.get();
-        cr.set_source_rgba(
-            color.red() as f64,
-            color.green() as f64,
-            color.blue() as f64,
-            color.alpha() as f64 * 0.9,
-        );
-        cr.arc(cx, cy, r, a0, a0 + PI * 1.15);
-        let _ = cr.stroke();
-    });
+        IconKind::Hand => draw_hand(cr),
+        IconKind::Pen => draw_pen(cr, color.alpha() as f64),
+        IconKind::Undo => draw_undo(cr),
+        IconKind::Redo => draw_redo(cr),
+        IconKind::ZoomOut => draw_zoom_out(cr),
+        IconKind::ZoomIn => draw_zoom_in(cr),
+        IconKind::Overview => draw_overview(cr),
+        IconKind::FullscreenEnter => draw_fullscreen_enter(cr),
+        IconKind::FullscreenExit => draw_fullscreen_exit(cr),
+        IconKind::Add => draw_add(cr),
+        IconKind::Close => draw_lines(cr, &[(5., 5., 15., 15.), (15., 5., 5., 15.)]),
+        IconKind::Previous => draw_triangle(cr, 14.5, 5.5),
+        IconKind::Next => draw_triangle(cr, 5.5, 14.5),
+    }
+    let _ = cr.restore();
+}
 
-    (area, phase)
+fn draw_lines(cr: &cairo::Context, lines: &[(f64, f64, f64, f64)]) {
+    for &(x0, y0, x1, y1) in lines {
+        cr.move_to(x0, y0);
+        cr.line_to(x1, y1);
+    }
+    let _ = cr.stroke();
+}
+
+/// A sheet with a plus, so that it does not look like the zoom button.
+fn draw_add(cr: &cairo::Context) {
+    cr.move_to(15., 8.);
+    cr.line_to(15., 3.);
+    cr.line_to(4., 3.);
+    cr.line_to(4., 17.);
+    cr.line_to(9., 17.);
+    draw_lines(cr, &[(14., 11., 14., 18.), (10.5, 14.5, 17.5, 14.5)]);
+}
+
+fn draw_triangle(cr: &cairo::Context, base: f64, tip: f64) {
+    cr.move_to(base, 4.);
+    cr.line_to(tip, 10.);
+    cr.line_to(base, 16.);
+    cr.close_path();
+    let _ = cr.fill();
 }
 
 fn draw_hand(cr: &cairo::Context) {
@@ -202,26 +193,6 @@ fn draw_redo(cr: &cairo::Context) {
     let _ = cr.stroke();
 }
 
-fn draw_clear_ink(cr: &cairo::Context) {
-    // Clean eraser block resting on a cleared baseline
-    cr.move_to(9.8, 4.4);
-    cr.line_to(15.6, 10.2);
-    cr.line_to(10.0, 15.8);
-    cr.line_to(6.2, 15.8);
-    cr.line_to(4.2, 13.8);
-    cr.close_path();
-    let _ = cr.stroke();
-
-    cr.move_to(7.1, 7.1);
-    cr.line_to(12.9, 12.9);
-    let _ = cr.stroke();
-
-    // Baseline
-    cr.move_to(10.0, 15.8);
-    cr.line_to(16.6, 15.8);
-    let _ = cr.stroke();
-}
-
 fn draw_zoom_out(cr: &cairo::Context) {
     cr.move_to(5.2, 10.0);
     cr.line_to(14.8, 10.0);
@@ -291,22 +262,6 @@ fn draw_fullscreen_exit(cr: &cairo::Context) {
     cr.line_to(8.2, 11.8);
     cr.line_to(4.0, 11.8);
     let _ = cr.stroke();
-}
-
-fn draw_warn(cr: &cairo::Context) {
-    cr.set_source_rgba(0.96, 0.72, 0.26, 0.95);
-    cr.move_to(10.0, 3.6);
-    cr.line_to(16.8, 15.6);
-    cr.line_to(3.2, 15.6);
-    cr.close_path();
-    let _ = cr.stroke();
-
-    cr.move_to(10.0, 8.2);
-    cr.line_to(10.0, 11.6);
-    let _ = cr.stroke();
-
-    cr.arc(10.0, 13.7, 0.85, 0.0, 2.0 * PI);
-    let _ = cr.fill();
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
