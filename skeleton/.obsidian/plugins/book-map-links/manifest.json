@@ -1,0 +1,10 @@
+{
+  "id": "book-map-links",
+  "name": "Book Map Links",
+  "version": "1.0.0",
+  "minAppVersion": "1.10.0",
+  "description": "Obsidian で資料やフォルダを移動・改名したとき、Book Map の机の配置が指す場所を直す。",
+  "author": "khimoo",
+  "authorUrl": "https://github.com/khimoo/memex-nix",
+  "isDesktopOnly": true
+}

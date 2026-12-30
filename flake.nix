@@ -94,6 +94,13 @@
             python3 ${./tests/test_layout.py} -v
             touch $out
           '';
+          book-map-links = pkgs.runCommand "book-map-links-tests" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          } ''
+            export LAYOUT_ROOT=${self}
+            node --test ${./tests/test_book_map_links.js}
+            touch $out
+          '';
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # cargo test はパッケージのビルドの中で走る。
           book-map = book-map.packages.${system}.default;

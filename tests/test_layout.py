@@ -120,6 +120,8 @@ class Layout(unittest.TestCase):
             self.assertFalse((vault/'Assets/references').exists())
             self.assertTrue((vault/'.claude/skills').is_symlink())
             self.assertTrue((vault/'.claude/skills/lint-zettel/SKILL.md').is_file())
+            for name in json.loads((vault/'.obsidian/community-plugins.json').read_text()):
+                self.assertTrue((vault/'.obsidian/plugins'/name/'manifest.json').is_file(), name)
             for name in NEW:
                 self.assertTrue((vault/name).is_dir(), name)
             for name in OLD:

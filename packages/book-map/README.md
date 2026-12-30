@@ -36,6 +36,14 @@ nix run . -- "$BOOK_MAP_ROOT/Desks/卒論"
 
 `Desks/別の机.json` のような JSON の机には、これまでどおり Library 内の資料だけを置けます。
 
+### Obsidian で資料を移動・改名する
+
+Obsidian のプラグイン [Book Map Links](../../skeleton/.obsidian/plugins/book-map-links/) を有効にすると、Obsidian で資料、フォルダ、机を移動・改名したときに、`Desks/` にあるすべての机の `.bookmap.json` と `別の配置-….bookmap.json` が新しい場所を指します。並べた位置と読んでいた位置は変わりません。`BOOK_MAP_ROOT` と Obsidian の Vault を同じフォルダにしてください。導入の手順は [memex-nix の README](../../README.md#book-map-の机を資料の移動に追従させる) にあります。
+
+- 移動・改名の前に、Book Map で開いている机を閉じてください。開いたまま配置を変えると、Book Map は古い場所を指す配置を `別の配置-….bookmap.json` に保存します。
+- ファイルマネージャーや `mv`、同期で移動したものと、`Desks/別の机.json` のような JSON の机、`Desks/` の外に置いてある机は対象外です。
+- 読めない `.bookmap.json` は変更せず、Obsidian に通知を出します。
+
 ## 1冊の全ページを見渡す
 
 PDF を1つだけ引数に渡すと従来の手書きビューアを開きます。手書きと編集履歴はこの PC に保存します。以下の操作はこのビューア専用です。

@@ -86,6 +86,19 @@ Home Manager では `homeModules.reading-desk` が library-sync と quaderno-syn
 
 `reading-desk` は library-sync と quaderno-sync の Home Manager モジュールを含みます。それぞれを単独で使う場合は `homeModules.library-sync` と `homeModules.quaderno-sync` を読み込みます。
 
+### Book Map の机を資料の移動に追従させる
+
+Obsidian のプラグイン Book Map Links は、Obsidian で資料やフォルダを移動・改名したときに、[机の配置が指す場所を直します](packages/book-map/README.md#obsidian-で資料を移動改名する)。新しく作る Vault には骨格と一緒に入ります。既存の Vault には次の手順で入れます。
+
+```sh
+vault=~/memex
+skeleton=$(nix build --no-link --print-out-paths github:khimoo/memex-nix#vault-skeleton)
+mkdir -p "$vault/.obsidian/plugins/book-map-links"
+install -m 644 "$skeleton"/.obsidian/plugins/book-map-links/* "$vault/.obsidian/plugins/book-map-links/"
+```
+
+Obsidian を再起動し、設定の「コミュニティプラグイン」で Book Map Links を有効にします。更新するときも同じ手順で上書きします。
+
 ## 手元のコピーを保存する
 
 Obsidian と同期処理が Vault を更新していないときに実行します。保存先と復元先には Vault の外の未使用のパスを指定します。
