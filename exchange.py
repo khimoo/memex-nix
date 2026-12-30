@@ -1,3 +1,4 @@
+from collections import defaultdict
 import ctypes
 from dataclasses import asdict, dataclass
 import hashlib
@@ -7,6 +8,7 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
+from device import Document
 import inkstate
 
 
@@ -60,7 +62,7 @@ def original(file):
 @dataclass
 class Link:
     path: str
-    revision: str
+    revision: str | None
     base: str
     stamp: list[int]
     target: str | None
@@ -135,11 +137,73 @@ class Exchange:
         inkstate.exchange(local, remote, write, document)
         return doc, local, remote
 
-    def add(self, path, doc):
+    def identify(self, docs, files):
+        known = defaultdict(list)
+        current = defaultdict(list)
+        ids = {}
+        for key, link in self.links.items():
+            if link.document:
+                known[link.document].append(key)
+        for key, doc in docs.items():
+            link = self.links.get(key)
+            if link and link.document and link.revision == doc.revision:
+                document = link.document
+            else:
+                document = inkstate.identity(self.device.read(key))
+                self.device.check(doc)
+                if link and link.document and document != link.document:
+                    raise ValueError(f"端末の文書 ID が変わりました  {doc.path}")
+            if document:
+                ids[key] = document
+                current[document].append(key)
+
+        copies = {}
+        for document, keys in current.items():
+            previous = known[document]
+            if len(keys) > 1:
+                if len(previous) != 1 or previous[0] not in keys:
+                    paths = "、".join(str(docs[k].path) for k in keys)
+                    raise ValueError(f"複製元を特定できません  {paths}")
+                for key in keys:
+                    if key == previous[0]:
+                        continue
+                    if key in self.links or docs[key].path in files:
+                        raise ValueError(f"複製先に既存の資料があります  {docs[key].path}")
+                    if Path(self.links[previous[0]].path) not in files:
+                        raise ValueError("複製元の移動または削除を先に解決してください")
+                    copies[key] = previous[0]
+            elif previous and keys[0] not in previous:
+                if len(previous) != 1 or keys[0] in self.links:
+                    raise ValueError("再送信された文書を特定できません")
+                link = self.links[previous[0]]
+                if Path(link.path) not in files:
+                    raise ValueError(f"再送信された文書の照合を保留します  {link.path}")
+                # A revision belongs to one device entry only.
+                link.revision = None
+                self.links[keys[0]] = self.links.pop(previous[0])
+        return ids, copies
+
+    def add(self, path, doc, document, source, candidate):
         file = safe(self.shelf, path, leaf_link=True)
         if doc:
             remote = self.device.read(doc.id)
             self.device.check(doc)
+            if inkstate.identity(remote) != document:
+                raise ValueError(f"同期中に文書 ID が変わりました  {path}")
+            if source:
+                if os.path.lexists(file):
+                    raise ValueError(f"複製先に既存の資料があります  {path}")
+                data = inkstate.fork(remote, document)
+                link = self.links[source]
+                self.device.check(Document(source, Path(link.path), link.revision))
+                self.device.check(doc)
+                doc = self.device.write(doc.id, path, data)
+                remote = data
+            if candidate:
+                if candidate.resolve(strict=True) != candidate or inkstate.identity(candidate.read_bytes()) != document:
+                    raise ValueError(f"リンク先の文書 ID が変わりました  {candidate}")
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.symlink_to(os.path.relpath(candidate, file.parent))
             if os.path.lexists(file):
                 target = original(file)
                 doc, local, remote = self.reconcile(file, target, doc, target.read_bytes(), remote)
@@ -154,6 +218,8 @@ class Exchange:
         else:
             target = original(file)
             raw = target.read_bytes()
+            if inkstate.identity(raw) != document:
+                raise ValueError(f"同期中に文書 ID が変わりました  {path}")
             local = inkstate.checkpoint(raw)
             if original(file) != target or target.read_bytes() != raw:
                 raise ValueError("同期中に PC の PDF が変更されました")
@@ -249,10 +315,39 @@ def scan(root):
     return files
 
 
-def sync(root, cache, device, remove=False):
+def find_sources(roots, wanted, shelf, cache):
+    result = {}
+    if not wanted:
+        return result
+    for root in roots:
+        root = root.resolve(strict=True)
+        if not root.is_dir() or any(root.is_relative_to(p) or p.is_relative_to(root)
+                                    for p in (shelf, cache)):
+            raise ValueError(f"原本の検索先を確認してください  {root}")
+        for here, dirs, names in root.walk(on_error=raise_walk_error):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in names:
+                path = here / name
+                if name.startswith(".") or path.suffix.lower() != ".pdf" or path.is_symlink():
+                    continue
+                if not path.is_file():
+                    continue
+                document = inkstate.file_identity(path)
+                if document in wanted:
+                    if document in result and result[document] != path:
+                        raise ValueError(f"原本の候補が複数あります  {result[document]}、{path}")
+                    result[document] = path
+    return result
+
+
+def sync(root, cache, device, remove=False, link_roots=()):
     session = Exchange(root, cache, device)
     docs = device.inventory()
     files = scan(root)
+    ids, copies = session.identify(docs, files)
+    wanted = {ids[k] for k, doc in docs.items()
+              if k in ids and k not in session.links and k not in copies and doc.path not in files}
+    sources = find_sources(link_roots, wanted, root, cache)
     errors = []
     reserved = {Path(v.path) for v in session.links.values()}
     remote_paths = {doc.path: doc.id for doc in docs.values()}
@@ -280,8 +375,19 @@ def sync(root, cache, device, remove=False):
     if errors:
         raise ValueError("\n".join(errors))
     remote = {doc.path: doc for doc in docs.values()}
+    occupied = {link.document: link.path for link in session.links.values() if link.document}
+    additions = {}
     for path in sorted(files.keys() | remote.keys()):
-        session.add(path, remote.get(path))
+        doc = remote.get(path)
+        source = copies.get(doc.id) if doc else None
+        document = ids.get(doc.id) if doc else inkstate.file_identity(original(root / path))
+        if document and not source:
+            if document in occupied:
+                raise ValueError(f"同じ文書 ID の資料があります  {occupied[document]}、{path}")
+            occupied[document] = path
+        additions[path] = (doc, document, source, sources.get(document))
+    for path, args in additions.items():
+        session.add(path, *args)
     print(f"同期済み  {len(session.links)}件")
 
 

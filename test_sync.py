@@ -286,6 +286,94 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), untagged)
         self.assertEqual(self.paper.read("1"), self.base)
 
+    def test_device_copy_keeps_its_own_ink(self):
+        self.link()
+        copy = self.paper.create(Path("別冊.pdf"), draw(self.base, "copy", 40))
+        self.source.write_bytes(draw(self.base, "original", 20))
+        self.run_sync()
+        local = self.bag / copy.path
+        self.assertFalse(local.is_symlink())
+        self.assertEqual(local.read_bytes(), self.paper.read(copy.id))
+        self.assertNotEqual(identity(local.read_bytes()), identity(self.base))
+        self.assertEqual(set(Book(local.read_bytes(), "copy").inks), {(0, "copy")})
+        self.assertEqual(set(Book(self.source.read_bytes(), "original").inks), {(0, "original")})
+        revision = self.paper.rev
+        self.run_sync()
+        self.assertEqual(self.paper.rev, revision)
+
+    def test_first_sync_cannot_choose_original(self):
+        self.link()
+        self.paper.create(Path("別冊.pdf"), self.base)
+        state = self.cache / "new"
+        state.mkdir()
+        other = self.bag.parent / "other"
+        revision = self.paper.rev
+        with self.assertRaisesRegex(ValueError, "複製元"):
+            sync(other, state, self.paper)
+        self.assertEqual(self.paper.rev, revision)
+        self.assertFalse(list(other.iterdir()))
+        self.run_sync()
+        sync(other, state, self.paper)
+        self.assertEqual(len({identity(f.read_bytes()) for f in other.iterdir()}), 2)
+
+    def test_reupload_new_entry_and_path(self):
+        self.link()
+        self.paper.remove(self.paper.docs["1"])
+        new = self.paper.create(Path("別名.pdf"), draw(self.base, "paper", 10))
+        self.run_sync()
+        self.assertEqual((self.bag / new.path).resolve(), self.source)
+        self.assertEqual(identity(self.source.read_bytes()), identity(self.base))
+        self.assertIn((0, "paper"), Book(self.source.read_bytes(), "PC").inks)
+        self.run_sync()
+        self.assertEqual(list(self.paper.docs), [new.id])
+
+    def test_recover_copy_after_lost_ack(self):
+        self.link()
+        copy = self.paper.create(Path("別冊.pdf"), self.base)
+        write = self.paper.write
+
+        def disconnect(*args):
+            write(*args)
+            raise ConnectionError
+
+        self.paper.write = disconnect
+        with self.assertRaises(ConnectionError):
+            self.run_sync()
+        self.paper.write = write
+        changed = self.paper.read(copy.id)
+        self.assertNotEqual(identity(changed), identity(self.base))
+        self.run_sync()
+        self.assertEqual((self.bag / copy.path).read_bytes(), changed)
+        self.assertEqual(self.source.read_bytes(), self.base)
+
+    def test_link_by_id_and_download_unmatched(self):
+        self.link()
+        library = self.bag.parent / "資料"
+        library.mkdir()
+        target = library / "別名.pdf"
+        target.write_bytes(draw(self.base, "pc", 10))
+        self.paper.create(Path("ノート.pdf"), pdf())
+        state = self.cache / "new"
+        state.mkdir()
+        other = self.bag.parent / "other"
+        extra = library / "重複.pdf"
+        extra.write_bytes(self.base)
+        with self.assertRaisesRegex(ValueError, "候補が複数"):
+            sync(other, state, self.paper, link_roots=[library])
+        self.assertFalse(list(other.iterdir()))
+        extra.unlink()
+        sync(other, state, self.paper, link_roots=[library])
+        self.assertEqual((other / self.file.name).resolve(), target)
+        self.assertFalse((other / "ノート.pdf").is_symlink())
+        self.assertIn((0, "pc"), Book(self.paper.read("1"), "端末").inks)
+
+    def test_duplicate_local_id(self):
+        self.link()
+        (self.bag / "別冊.pdf").write_bytes(self.base)
+        with self.assertRaisesRegex(ValueError, "同じ文書 ID"):
+            self.run_sync()
+        self.assertEqual(list(self.paper.docs), ["1"])
+
     def test_wrong_device(self):
         self.link()
         self.paper.identity = "other"

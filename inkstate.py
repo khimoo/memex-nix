@@ -52,7 +52,10 @@ class State:
 
     @classmethod
     def read(cls, book):
-        doc = book.doc
+        return cls.from_pdf(book.doc)
+
+    @classmethod
+    def from_pdf(cls, doc):
         kind, raw = doc.xref_get_key(doc.pdf_catalog(), FIELD)
         if kind != "string":
             raise ValueError("同期情報がありません")
@@ -81,6 +84,17 @@ def initialize(data):
     book = Book(data, "原本")
     if book.doc.xref_get_key(book.doc.pdf_catalog(), FIELD)[0] != "null":
         raise ValueError("初期化済みです")
+    return fresh_state(book)
+
+
+def fork(data, expected):
+    book = Book(data, "複製")
+    if State.read(book).document != expected:
+        raise ValueError("複製元の文書 ID が変わりました")
+    return fresh_state(book)
+
+
+def fresh_state(book):
     live = {k: (uuid4().hex, h) for k, h in inspect(book).items()}
     return State(uuid4().hex, live, set()).save(book)
 
@@ -160,6 +174,14 @@ def render(book, current, target, sources, books):
         if key != original:
             book.doc.xref_set_key(pdf.pdf_to_num(obj), "NM", pymupdf.get_pdf_str(key[1]))
     return target.save(book)
+
+
+def file_identity(path):
+    # Read only the catalog when looking through unrelated, potentially large PDFs.
+    with pymupdf.open(path) as doc:
+        if not doc.is_pdf or doc.needs_pass or doc.xref_get_key(doc.pdf_catalog(), FIELD)[0] == "null":
+            return None
+        return State.from_pdf(doc).document
 
 
 def identity(data):
