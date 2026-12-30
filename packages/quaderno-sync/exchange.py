@@ -1,6 +1,6 @@
 from collections import defaultdict
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
@@ -77,6 +77,14 @@ class Link:
     target: str | None
     remote_hash: str | None = None
     document: str | None = None
+    layout: list[str] | None = None
+    marks: list[str] = field(default_factory=list)
+    # Hashes of what an unfinished sync may have written to the PC and the device.
+    pending: list[list[str]] = field(default_factory=lambda: [[], []])
+
+    def clean(self, local, remote):
+        return (sha(local) in (self.base, *self.pending[0]),
+                sha(remote) in (self.remote_hash or self.base, *self.pending[1]))
 
 
 class Exchange:
@@ -110,7 +118,7 @@ class Exchange:
         self.device.check(doc)
         self.links[doc.id] = Link(str(doc.path), doc.revision, sha(local),
                                   inode(file), str(target) if file.is_symlink() else None,
-                                  sha(remote), inkstate.identity(local))
+                                  sha(remote), *inkstate.describe(local))
         self.save()
 
     def settle(self, link):
@@ -157,7 +165,8 @@ class Exchange:
         self.device.check(doc)
         if {inkstate.identity(local), inkstate.identity(remote)} != {link.document}:
             raise ValueError("原本と端末の文書 ID が一致しません")
-        inkstate.compatible(Book(local, "PC"), Book(remote, "端末"))
+        if not link.clean(local, remote)[0]:
+            inkstate.compatible(Book(local, "PC"), Book(remote, "端末"))
         if os.path.lexists(link.target) or original(target) != target:
             raise ValueError("同期中に原本が移動されました")
 
@@ -172,12 +181,16 @@ class Exchange:
         self.settle(link)
         print(f"リンクを直しました  {path} → {target}")
 
-    def reconcile(self, file, target, doc, local, remote, document=None):
+    def reconcile(self, file, target, doc, local, remote, link=None):
         def write(side, expected, data):
             nonlocal doc, local, remote
             self.device.check(doc)
             if original(file) != target or target.read_bytes() != local:
                 raise ValueError("同期中に PC の PDF が変更されました")
+            if link:
+                # Recorded first, so a retry can tell our own write from an edit.
+                link.pending[side].append(sha(data))
+                self.save()
             if side:
                 if self.device.read(doc.id) != expected:
                     raise ValueError("同期中に端末の PDF が変更されました")
@@ -189,6 +202,14 @@ class Exchange:
                 atomic(target, data, True)
                 local = data
 
+        def keep(data):
+            archive = self.cache / "removed" / sha(data)
+            archive.mkdir(parents=True, exist_ok=True)
+            if not (archive / file.name).exists():
+                atomic(archive / file.name, data)
+                print(f"置き換える前の PDF を残しました  {archive / file.name}")
+
+        document = link.document if link else None
         if document is None:
             # An interrupted first registration can leave only one copy tagged.
             pending = self.cache / ("init-" + sha(doc.id.encode()) + ".json")
@@ -202,7 +223,8 @@ class Exchange:
                 pending.unlink()
             if not inkstate.identity(local) or not inkstate.identity(remote):
                 raise ValueError("同じ場所に同期元を確認できない PDF があります")
-        inkstate.exchange(local, remote, write, document)
+        synced = inkstate.Synced(link.clean(local, remote), link.layout, set(link.marks)) if document else None
+        inkstate.exchange(local, remote, write, document, synced, keep)
         return doc, local, remote
 
     def identify(self, docs, files):
@@ -346,9 +368,13 @@ class Exchange:
             raise ValueError("移動先に別の資料があります")
         if (link.document and path == old == doc.path and doc.revision == link.revision
                 and sha(local) == link.base and inode(file) == link.stamp):
+            if link.layout is None:
+                # Recorded by a version that could not merge around inserted pages.
+                _, link.layout, link.marks = inkstate.describe(local)
+                self.save()
             return
         remote = self.device.read(key)
-        doc, local, remote = self.reconcile(file, target, doc, local, remote, link.document)
+        doc, local, remote = self.reconcile(file, target, doc, local, remote, link)
         self.device.check(doc)
         if doc.path != new:
             doc = self.device.rename(doc, new)

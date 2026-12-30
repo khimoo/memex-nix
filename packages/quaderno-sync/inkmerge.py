@@ -1,3 +1,6 @@
+from collections import deque
+from hashlib import sha256
+import json
 from math import isclose
 
 import pymupdf
@@ -6,6 +9,7 @@ from pymupdf import mupdf as pdf
 
 INHERITED = ("Resources", "MediaBox", "CropBox", "Rotate")
 ENCODING = ("Length", "Filter", "DecodeParms", "DL")
+IMAGE_FILTERS = {"DCTDecode", "JPXDecode", "JBIG2Decode", "CCITTFaxDecode"}
 
 
 def items(array):
@@ -56,8 +60,88 @@ class Book:
                     self.inks[number, nm] = annot
             self.others.append(others)
 
-    def root(self, key):
-        return pdf.pdf_dict_gets(pdf.pdf_trailer(self.raw), key)
+    def layout(self):
+        """Fingerprint the outline, then every page without its ink.
+
+        Unlike Comparison, this can be stored and compared with a later file.
+        Equal fingerprints mean equal content; a rewritten file may differ.
+        """
+        outline = [[level, title] for level, title, _ in self.doc.get_toc()]
+        numbers = {pdf.pdf_to_num(page) for page in self.pages}
+        streams = {}
+        return [sha256(json.dumps(outline).encode()).hexdigest()[:32],
+                *(self.fingerprint(i, numbers, streams) for i in range(len(self.pages)))]
+
+    def fingerprint(self, number, numbers, streams):
+        page = self.pages[number]
+        out = sha256()
+        seen = {}
+        todo = deque()
+
+        def put(obj):
+            if pdf.pdf_is_indirect(obj) and (pdf.pdf_is_dict(obj) or pdf.pdf_is_array(obj)):
+                num = pdf.pdf_to_num(obj)
+                if num in numbers:
+                    # Page numbers shift when pages are inserted.
+                    out.update(b"self " if num == pdf.pdf_to_num(page) else b"page ")
+                    return
+                if num not in seen:
+                    seen[num] = len(seen)
+                    todo.append(obj)
+                out.update(b"ref%d " % seen[num])
+            else:
+                expand(obj)
+
+        def expand(obj):
+            if pdf.pdf_is_array(obj):
+                out.update(b"[")
+                for item in items(obj):
+                    put(item)
+                out.update(b"]")
+            elif pdf.pdf_is_dict(obj):
+                skip = ()
+                if pdf.pdf_is_stream(obj):
+                    skip, data = self.stream(obj, streams)
+                    out.update(data)
+                fields(entries(obj, skip))
+            elif pdf.pdf_is_number(obj):
+                out.update(b"%.3f " % (round(pdf.pdf_to_real(obj), 3) + 0.0))
+            elif pdf.pdf_is_name(obj):
+                out.update(f"/{pdf.pdf_to_name(obj)} ".encode())
+            else:
+                buffer = pdf.FzBuffer(64)
+                printer = pdf.FzOutput(buffer)
+                pdf.pdf_print_obj(printer, obj, 1, 1)
+                printer.fz_close_output()
+                out.update(buffer.fz_buffer_extract() + b" ")
+
+        def fields(values):
+            out.update(b"<<")
+            for key in sorted(values):
+                out.update(f"/{key} ".encode())
+                put(values[key])
+            out.update(b">>")
+
+        body = entries(page, ("Parent", "Annots", *INHERITED))
+        inherited = {k: pdf.pdf_dict_gets_inheritable(page, k) for k in INHERITED}
+        fields(body | {k: v for k, v in inherited.items() if not pdf.pdf_is_null(v)})
+        for annot in self.others[number]:
+            put(annot)
+        while todo:
+            expand(todo.popleft())
+        return out.hexdigest()[:32]
+
+    @staticmethod
+    def stream(obj, cache):
+        num = pdf.pdf_to_num(obj)
+        if num not in cache:
+            filters = pdf.pdf_dict_gets(obj, "Filter")
+            names = items(filters) if pdf.pdf_is_array(filters) else [filters]
+            # Decoding scanned pages is slow, and editors do not recompress them.
+            image = any(pdf.pdf_to_name(name) in IMAGE_FILTERS for name in names)
+            skip, load = (("Length", "DL"), pdf.pdf_load_raw_stream) if image else (ENCODING, pdf.pdf_load_stream)
+            cache[num] = skip, sha256(load(obj).fz_buffer_extract()).digest()
+        return cache[num]
 
     def remove(self, key):
         number, nm = key

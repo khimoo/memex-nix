@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ import pymupdf
 from device import Document
 import exchange
 from exchange import sync
-from inkstate import identity, State
+from inkstate import identity, initialize, State
 from inkmerge import Book
 
 
@@ -25,6 +26,38 @@ def draw(data, name, y):
         line = page.add_ink_annot([[(10, y), (100, y)]])
         doc.xref_set_key(line.xref, "NM", f"({name})")
         return doc.tobytes()
+
+
+def change(data, action):
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        action(doc)
+        return doc.tobytes(garbage=3, deflate=True)
+
+
+def insert(doc, number, title):
+    page = doc.new_page(number)
+    if title:
+        page.insert_text((50, 50), title)
+
+
+def add_ink(page, name, y=20):
+    line = page.add_ink_annot([[(10, y), (100, y)]])
+    page.parent.xref_set_key(line.xref, "NM", f"({name})")
+
+
+def erase(page, name):
+    page.delete_annot(next(a for a in page.annots() if a.info["id"] == name))
+
+
+def note(doc):
+    doc[0].add_text_annot((100, 100), "note")
+
+
+def content(data):
+    """List the text of each page, followed by the names of its ink."""
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return [(page.get_text().strip(), *sorted(a.info["id"] for a in page.annots(types=[pymupdf.PDF_ANNOT_INK])))
+                for page in doc]
 
 
 class Paper:
@@ -68,6 +101,10 @@ class Sync(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        # Interruptions are simulated in this process, so waiting for the disk proves nothing.
+        fsync = patch.object(exchange.os, "fsync")
+        fsync.start()
+        self.addCleanup(fsync.stop)
         root = Path(tmp.name)
         self.bag = root / "bag"
         self.bag.mkdir()
@@ -602,6 +639,317 @@ class Sync(unittest.TestCase):
                 stops += 1
                 stop += 1
         self.assertGreaterEqual(stops, 18)
+
+    def book(self, *titles, ink=()):
+        """Link an original with one page per title, already synchronized."""
+        with pymupdf.open() as doc:
+            for title in titles:
+                doc.new_page().insert_text((50, 50), title)
+            for number, name in ink:
+                add_ink(doc[number], name)
+            self.base = doc.tobytes()
+        self.link()
+
+    def edit(self, *actions):
+        """Edit the PC and the device copy, each starting from what it has now."""
+        pc, device = (change(data, action) if action else data for action, data in
+                      zip(actions, (self.source.read_bytes(), self.paper.read("1"))))
+        if pc != self.source.read_bytes():
+            self.source.write_bytes(pc)
+        if device != self.paper.read("1"):
+            self.paper.write("1", Path("本.pdf"), device)
+
+    def assert_synced(self, *expected):
+        for data in (self.source.read_bytes(), self.paper.read("1")):
+            self.assertEqual(content(data), list(expected))
+        revision, data = self.paper.rev, self.source.read_bytes()
+        self.run_sync()
+        self.assertEqual((self.paper.rev, self.source.read_bytes()), (revision, data))
+
+    def assert_conflict(self, message="競合"):
+        before = self.source.read_bytes(), self.paper.data.copy()
+        with self.assertRaisesRegex(ValueError, message):
+            self.run_sync()
+        self.assertEqual((self.source.read_bytes(), self.paper.data), before)
+
+    def test_page_changes_on_one_side(self):
+        cases = {
+            "append": (lambda doc: insert(doc, 2, "new"), [("a", "x"), ("b", "y"), ("new",)]),
+            "insert": (lambda doc: insert(doc, 0, "new"), [("new",), ("a", "x"), ("b", "y")]),
+            "remove": (lambda doc: doc.delete_page(0), [("b", "y")]),
+            "reorder": (lambda doc: doc.move_page(0), [("b", "y"), ("a", "x")]),
+            "both": (lambda doc: (doc.delete_page(0), insert(doc, 1, "new")), [("b", "y"), ("new",)]),
+            "insert and draw": (lambda doc: (insert(doc, 0, "new"), add_ink(doc[0], "z"), add_ink(doc[1], "w")),
+                                [("new", "z"), ("a", "w", "x"), ("b", "y")]),
+        }
+        for name, (action, expected) in cases.items():
+            for side in (0, 1):
+                with self.subTest(name, side=side):
+                    self.doCleanups()
+                    self.setUp()
+                    self.book("a", "b", ink=[(0, "x"), (1, "y")])
+                    old = identity(self.base)
+                    self.edit(*((action, None) if side == 0 else (None, action)))
+                    self.run_sync()
+                    self.assert_synced(*expected)
+                    self.assertEqual(identity(self.source.read_bytes()), old)
+                    kept = [p.read_bytes() for p in (self.cache / "removed").rglob("*.pdf")]
+                    lost = side == 1 and name in ("remove", "both")
+                    self.assertEqual(kept, [self.base] if lost else [])
+
+    def test_text_annotation_on_one_side(self):
+        for actions in ((note, None), (None, note)):
+            self.doCleanups()
+            self.setUp()
+            self.book("a")
+            self.edit(*actions)
+            self.run_sync()
+            for data in (self.source.read_bytes(), self.paper.read("1")):
+                self.assertEqual(len(Book(data, "test").others[0]), 2)
+
+    def test_insert_pages_while_other_side_draws(self):
+        def pages(doc):
+            insert(doc, 0, "new")
+            insert(doc, 2, "mid")
+            add_ink(doc[0], "p")
+            add_ink(doc[3], "q")
+
+        def ink(doc):
+            erase(doc[0], "x")
+            add_ink(doc[0], "r", 80)
+            add_ink(doc[1], "q", 90)
+
+        for actions in ((pages, ink), (ink, pages)):
+            self.doCleanups()
+            self.setUp()
+            self.book("a", "b", ink=[(0, "x"), (1, "y")])
+            self.edit(*actions)
+            self.run_sync()
+            for data in (self.source.read_bytes(), self.paper.read("1")):
+                state = State.read(Book(data, "test"))
+                # Both sides named a stroke "q", so one of them gets a new name.
+                self.assertEqual([len(p) - 1 for p in content(data)], [1, 1, 0, 3])
+                self.assertEqual(content(data)[1], ("a", "r"))
+                self.assertEqual(len(state.live), 5)
+            revision = self.paper.rev
+            self.run_sync()
+            self.assertEqual(self.paper.rev, revision)
+
+    def test_insert_between_blank_pages(self):
+        # The ink already on a blank page tells it apart from the new one.
+        self.book("", "", ink=[(0, "x"), (1, "y")])
+        self.edit(lambda doc: insert(doc, 1, ""), lambda doc: add_ink(doc[1], "z"))
+        self.run_sync()
+        self.assert_synced(("", "x"), ("",), ("", "y", "z"))
+
+    def test_hold_when_blank_page_is_ambiguous(self):
+        self.book("", "b")
+        self.edit(lambda doc: insert(doc, 0, ""), lambda doc: add_ink(doc[0], "z"))
+        self.assert_conflict("一つに決められません")
+
+    def test_ambiguity_away_from_ink_does_not_hold(self):
+        self.book("", "b")
+        self.edit(lambda doc: insert(doc, 0, ""), lambda doc: add_ink(doc[1], "z"))
+        self.run_sync()
+        self.assert_synced(("",), ("",), ("b", "z"))
+
+    def test_hold_when_page_was_duplicated(self):
+        for action in (lambda doc: add_ink(doc[0], "z"), lambda doc: erase(doc[0], "x")):
+            self.doCleanups()
+            self.setUp()
+            self.book("a", ink=[(0, "x")])
+
+            def duplicate(doc):
+                insert(doc, 1, "a")
+                add_ink(doc[1], "x")
+
+            self.edit(duplicate, action)
+            self.assert_conflict("一つに決められません")
+
+    def test_hold_concurrent_page_changes(self):
+        draw_a = lambda doc: add_ink(doc[0], "z")
+        for actions in ((lambda doc: insert(doc, 0, "p"), lambda doc: insert(doc, 2, "q")),
+                        (lambda doc: doc.delete_page(0), draw_a),
+                        (lambda doc: doc.move_page(0), draw_a),
+                        (lambda doc: (doc.delete_page(1), insert(doc, 1, "q")), draw_a),
+                        (lambda doc: insert(doc, 0, "p"), note),
+                        (note, draw_a)):
+            for pair in (actions, actions[::-1]):
+                self.doCleanups()
+                self.setUp()
+                self.book("a", "b")
+                self.edit(*pair)
+                self.assert_conflict()
+
+    def test_hold_when_blank_pages_shifted(self):
+        # The page count and the pages look the same, but the ink tells they moved.
+        def replace(doc):
+            doc.delete_page(1)
+            insert(doc, 2, "")
+
+        for action in (lambda doc: add_ink(doc[2], "z"), lambda doc: erase(doc[2], "c")):
+            for actions in ((replace, action), (action, replace)):
+                self.doCleanups()
+                self.setUp()
+                self.book("", "", "", ink=[(0, "a"), (1, "b"), (2, "c")])
+                self.edit(*actions)
+                self.assert_conflict()
+        self.doCleanups()
+        self.setUp()
+        self.book("", "", "", ink=[(0, "a"), (1, "b"), (2, "c")])
+        self.edit(None, replace)
+        self.run_sync()
+        self.assert_synced(("", "a"), ("", "c"), ("",))
+
+    def test_same_pages_added_on_both_sides(self):
+        self.book("a", ink=[(0, "x")])
+        added = change(self.base, lambda doc: insert(doc, 0, "new"))
+        self.source.write_bytes(change(added, lambda doc: add_ink(doc[1], "p")))
+        self.paper.write("1", Path("本.pdf"), change(added, lambda doc: add_ink(doc[0], "q")))
+        self.run_sync()
+        self.assert_synced(("new", "q"), ("a", "p", "x"))
+
+    def test_hold_older_copy(self):
+        self.book("a", "b")
+        self.edit(None, lambda doc: insert(doc, 1, "new"))
+        self.run_sync()
+        self.source.write_bytes(self.base)
+        self.assert_conflict("古い")
+        self.source.write_bytes(change(self.base, lambda doc: add_ink(doc[0], "z")))
+        self.assert_conflict("古い")
+
+    def test_hold_unrelated_document(self):
+        self.book("a")
+        for data in (pdf(), initialize(change(pdf(), lambda doc: insert(doc, 1, "a")))):
+            self.source.write_bytes(data)
+            self.assert_conflict("")
+            self.source.write_bytes(self.base)
+            self.paper.data["1"] = data
+            self.paper.docs["1"] = Document("1", Path("本.pdf"), str(id(data)))
+            self.assert_conflict("")
+            self.paper.write("1", Path("本.pdf"), self.base)
+            self.run_sync()
+
+    def test_page_changes_reach_other_pc(self):
+        self.book("a", "b", ink=[(0, "x"), (1, "y")])
+        other = self.cache.parent / "second"
+        state = self.cache.parent / "second-state"
+        state.mkdir()
+        sync(other, state, self.paper)
+        copy = other / self.file.name
+        self.edit(lambda doc: insert(doc, 0, "new"), None)
+        self.run_sync()
+        self.edit(None, lambda doc: insert(doc, 2, "mid"))
+        self.run_sync()
+        # The second PC still has the two original pages.
+        copy.write_bytes(change(copy.read_bytes(), lambda doc: (erase(doc[1], "y"), add_ink(doc[1], "z"))))
+        sync(other, state, self.paper)
+        self.run_sync()
+        expected = ("new",), ("a", "x"), ("mid",), ("b", "z")
+        self.assertEqual(content(copy.read_bytes()), list(expected))
+        self.assert_synced(*expected)
+        # A removed page stays removed, and its old copy on the other PC does not return.
+        self.edit(lambda doc: doc.delete_page(0), None)
+        self.run_sync()
+        sync(other, state, self.paper)
+        self.run_sync()
+        self.assertEqual(content(copy.read_bytes()), list(expected[1:]))
+        self.assert_synced(*expected[1:])
+
+    def test_state_from_before_page_layouts(self):
+        self.book("a", "b")
+
+        def forget():
+            state = json.loads(self.cache.joinpath("state.json").read_text())
+            for link in state["links"].values():
+                for key in ("layout", "marks", "pending"):
+                    del link[key]
+            self.cache.joinpath("state.json").write_text(json.dumps(state))
+
+        forget()
+        self.edit(None, lambda doc: insert(doc, 0, "new"))
+        self.run_sync()
+        self.assert_synced(("new",), ("a",), ("b",))
+        forget()
+        pages, ink = lambda doc: insert(doc, 0, "more"), lambda doc: add_ink(doc[1], "z")
+        saved = self.source.read_bytes(), self.paper.read("1")
+        self.edit(pages, ink)
+        self.assert_conflict()
+        self.source.write_bytes(saved[0])
+        self.paper.write("1", Path("本.pdf"), saved[1])
+        self.run_sync()
+        self.edit(pages, ink)
+        self.run_sync()
+        self.assert_synced(("more",), ("new",), ("a", "z"), ("b",))
+
+    def test_resume_page_changes_from_every_interruption(self):
+        pages = lambda doc: insert(doc, 0, "new")
+        ink = lambda doc: add_ink(doc[1], "z")
+        cases = [((pages, None), [("new",), ("a", "x"), ("b",)]),
+                 ((None, pages), [("new",), ("a", "x"), ("b",)]),
+                 ((lambda doc: doc.delete_page(1), None), [("a", "x")]),
+                 ((None, lambda doc: doc.delete_page(1)), [("a", "x")]),
+                 ((pages, ink), [("new",), ("a", "x"), ("b", "z")]),
+                 ((ink, pages), [("new",), ("a", "x"), ("b", "z")])]
+        stops = 0
+        for number, (actions, expected) in enumerate(cases):
+            for after in (False, True):
+                # A page added to a finished copy before the retry must also survive.
+                for later in (False, True):
+                    stop = 0
+                    while True:
+                        self.doCleanups()
+                        self.setUp()
+                        self.book("a", "b", ink=[(0, "x")])
+                        self.edit(*actions)
+                        died = self.interrupt(stop, after)
+                        result = expected
+                        if later and content(self.source.read_bytes()) == expected:
+                            self.edit(lambda doc: insert(doc, len(doc), "later"), None)
+                            result = [*expected, ("later",)]
+                        with self.subTest(case=number, stop=stop, after=after, later=later):
+                            self.run_sync()
+                            self.assert_synced(*result)
+                        if not died:
+                            break
+                        stops += 1
+                        stop += 1
+        self.assertGreater(stops, 40)
+
+    def interrupt(self, stop, after):
+        """Run a sync that dies around one of its writes; tell whether it died."""
+        class Crash(BaseException):
+            pass
+
+        count = 0
+
+        def wrap(call):
+            def run(*args):
+                nonlocal count
+                mine, count = count, count + 1
+                if mine == stop and not after:
+                    raise Crash
+                result = call(*args)
+                if mine == stop:
+                    raise Crash
+                return result
+            return run
+
+        with (patch.object(exchange, "atomic", wrap(exchange.atomic)),
+              patch.object(self.paper, "write", wrap(self.paper.write))):
+            try:
+                self.run_sync()
+            except Crash:
+                return True
+        return False
+
+    def test_repair_moved_original_after_device_adds_page(self):
+        self.library()
+        self.source.rename(self.moved)
+        self.paper.write("1", Path("本.pdf"), change(self.base, lambda doc: insert(doc, 1, "new")))
+        self.search()
+        self.assertEqual(self.file.resolve(), self.moved)
+        self.assertEqual(content(self.moved.read_bytes()), [("",), ("new",)])
 
     def test_wrong_device(self):
         self.link()
