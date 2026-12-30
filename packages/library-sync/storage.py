@@ -8,10 +8,15 @@ import tempfile
 import pymupdf
 
 
-def move(source, target):
+# Hidden, so an interrupted run never shares its own temporary files.
+PREFIX = ".library-sync-"
+NOREPLACE, EXCHANGE = 1, 2
+
+
+def move(source, target, flag=NOREPLACE):
     # Linux RENAME_NOREPLACE also protects against files created outside our lock.
     rename = ctypes.CDLL(None, use_errno=True).renameat2
-    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1):
+    if rename(-100, os.fsencode(source), -100, os.fsencode(target), flag):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
 
@@ -35,7 +40,7 @@ def sha(data):
 
 
 def atomic(path, data, replace=False):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=PREFIX, delete=False) as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
@@ -43,6 +48,35 @@ def atomic(path, data, replace=False):
         (os.replace if replace else move)(f.name, path)
     finally:
         Path(f.name).unlink(missing_ok=True)
+
+
+def holds(path, value):
+    return regular(path) and digest(path) == value
+
+
+def overwrite(path, data, old):
+    """Replace only the version we expect. An edit that slipped in goes back."""
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=PREFIX) as tmp:
+        new = Path(tmp) / "new"
+        atomic(new, data)
+        move(new, path, EXCHANGE)
+        if not holds(new, old):
+            move(new, path, EXCHANGE)
+            raise ValueError(f"同期中に変更されました  {path}")
+
+
+def aside(path):
+    return path.with_name(PREFIX + sha(os.fsencode(path.name))[:16])
+
+
+def discard(path, old):
+    """Delete only the version we expect. The fixed name lets the next run finish or undo it."""
+    held = aside(path)
+    move(path, held)
+    if not holds(held, old):
+        move(held, path)
+        raise ValueError(f"同期中に変更されました  {path}")
+    held.unlink()
 
 
 def safe(root, path):

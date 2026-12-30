@@ -99,6 +99,29 @@
           book-map = book-map.packages.${system}.default;
           library-sync = library-sync.checks.${system}.sync;
           quaderno-sync = quaderno-sync.checks.${system}.sync;
+          reading =
+            let
+              config = import ./tests/reading.nix {
+                inherit pkgs;
+                modules = with self.homeModules; [ memex reading-desk reading-in-memex ];
+              };
+              names = set: builtins.attrNames set;
+            in
+            assert builtins.all (entry: entry.assertion) config.assertions;
+            assert names config.systemd.user.services == [ "library-backup" "library-sync" ];
+            assert names config.systemd.user.timers == [ "library-backup" "library-sync" ];
+            pkgs.runCommand "reading-in-memex-tests" {
+              nativeBuildInputs = [ pkgs.python3 pkgs.git ];
+              READING_SERVICES = pkgs.writeText "services.json" (builtins.toJSON config.systemd.user.services);
+            } ''
+              export HOME=$TMPDIR LC_ALL=C.UTF-8
+              cp ${./tests/test_reading.py} test_reading.py
+              for name in test_scope_move_and_restore test_broken_setup_stops_without_changes; do
+                python3 -B -m unittest -v "test_reading.Vaults.$name" & pids+=($!)
+              done
+              for pid in "''${pids[@]}"; do wait "$pid"; done
+              touch $out
+            '';
         });
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixpkgs-fmt);

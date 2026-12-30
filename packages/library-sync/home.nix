@@ -2,8 +2,9 @@ package:
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.library-sync;
-  roots = { library = { inherit (cfg) directory repository inkMerger include exclude fileFilter; }; } // cfg.collections;
+  roots = { library = { inherit (cfg) directory repository inkMerger folders include exclude fileFilter; }; } // cfg.collections;
   env = root: {
+    LIBRARY_FOLDERS = if root.folders == [] then "" else builtins.toJSON root.folders;
     LIBRARY_INCLUDE = if root.include == null then "" else builtins.toJSON root.include;
     LIBRARY_EXCLUDE = if root.exclude == [] then "" else builtins.toJSON root.exclude;
     LIBRARY_FILE_FILTER = if root.fileFilter == null then "" else root.fileFilter;
@@ -14,6 +15,11 @@ let
     LIBRARY_INK_MERGER = if root.inkMerger == null then "" else root.inkMerger;
   };
   options = {
+    folders = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[^/.][^/]*");
+      default = [];
+      description = "Top-level folders of directory to use. Every one must exist. Empty means the whole directory.";
+    };
     include = lib.mkOption { type = lib.types.nullOr (lib.types.listOf lib.types.nonEmptyStr); default = null; };
     exclude = lib.mkOption { type = lib.types.listOf lib.types.nonEmptyStr; default = []; };
     fileFilter = lib.mkOption { type = lib.types.nullOr (lib.types.strMatching "/.+"); default = null; };

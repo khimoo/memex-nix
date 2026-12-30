@@ -9,27 +9,25 @@ let
 in
 {
   options.services.reading-desk.inMemex = lib.mkEnableOption ''
-    memex の Vault を読書環境の置き場にし、attachments/ と Desks/ も library-sync で同期する。
-    services.library-sync.collections の attachments と desks に repository の指定が要る'';
+    memex の Vault を読書環境の置き場にし、Library/、Desks/、attachments/ を一つの library-sync でまとめて扱う。
+    services.library-sync.repository には、この3つのフォルダ専用の新しい保存先を指定する'';
 
   config = lib.mkIf (config.services.reading-desk.enable && config.services.reading-desk.inMemex) {
     services.reading-desk.root = memex.vaultDir;
-    services.library-sync.collections = {
-      attachments.directory = "${memex.vaultDir}/attachments";
-      desks = {
-        directory = "${memex.vaultDir}/Desks";
-        include = map (ext: "**/*.${ext}") [
-          "pdf" "png" "jpg" "jpeg" "webp" "gif" "svg" "mp4" "csv"
-        ];
-        exclude = map (dir: "**/${dir}/**") [
-          "target" "node_modules" "dist" "build" "__pycache__" "venv" "result"
-        ];
-        fileFilter = lib.getExe (pkgs.writeShellApplication {
-          name = "desk-files";
-          runtimeInputs = [ pkgs.gitMinimal pkgs.python3 ];
-          text = "exec python3 -I ${./desk_files.py}";
-        });
-      };
+    services.library-sync = {
+      directory = memex.vaultDir;
+      folders = [ "Library" "Desks" "attachments" ];
+      include = [ "Library/**" "attachments/**" ] ++ map (ext: "Desks/**/*.${ext}") [
+        "pdf" "png" "jpg" "jpeg" "webp" "gif" "svg" "mp4" "csv"
+      ];
+      exclude = map (dir: "Desks/**/${dir}/**") [
+        "target" "node_modules" "dist" "build" "__pycache__" "venv" "result"
+      ];
+      fileFilter = lib.getExe (pkgs.writeShellApplication {
+        name = "desk-files";
+        runtimeInputs = [ pkgs.gitMinimal pkgs.python3 ];
+        text = "exec python3 -I ${./desk_files.py}";
+      });
     };
     services.memex.excludePaths = [
       "attachments"
@@ -42,8 +40,6 @@ in
       ".Reading-share"
     ];
     systemd.user.services = lib.genAttrs [
-      "attachments-sync" "attachments-backup"
-      "desks-sync" "desks-backup"
       "library-sync" "library-backup"
     ] (_: guard);
   };

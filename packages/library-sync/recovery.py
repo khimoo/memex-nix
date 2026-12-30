@@ -32,5 +32,7 @@ def recover(root, destination):
         if values != {k: v for k, (v, _) in entries.items() if v is not None}:
             raise ValueError("復元した資料が世代の記録と一致しません")
         record = dict(node=node, seq=seq, stamps=stamps, entries=entries, published=entries)
+        if (outgoing / "deletions").exists():
+            record["deletions"] = json.loads((outgoing / "deletions").read_text())
         atomic(work / "state.json", json.dumps(record).encode())
         print(f"{node} の世代 {seq}  {len(values)}件")

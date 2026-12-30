@@ -69,13 +69,20 @@ Home Manager では `homeModules.reading-desk` が library-sync と quaderno-syn
   };
   services.library-sync = {
     node = "desktop";
-    repository = "rclone:gdrive:Library";
+    repository = "rclone:gdrive:Vault";
     passwordFile = "/home/me/.config/library-sync/password";
-    collections.attachments.repository = "rclone:gdrive:attachments";
-    collections.desks.repository = "rclone:gdrive:Desks";
   };
 }
 ```
+
+`inMemex` では、Vault の `Library/`、`Desks/`、`attachments/` を一つの保存先と世代で同期・バックアップします。3つのフォルダと `Desks/.gitignore` が必要です。
+
+- `Library/` と `attachments/` は、Git が追跡していない通常のファイルをすべて扱います。
+- `Desks/` は、`Desks/.gitignore` の `*` で無視した PDF、PNG、JPEG、WebP、GIF、SVG、MP4、CSV を扱います。ほかの規則で無視したファイルとビルド先は対象外です。
+- 隠しファイル、リンク、中にある別の Git リポジトリ、QUADERNO、Vault のほかの場所は対象外です。
+- Git で判定できないとき、またはフォルダが一つでもないときは、変更せずに停止します。
+
+コマンドは `library-sync` で、パスは `Library/本.pdf` のように Vault から指定します。同期記録は Vault の隣の `.<Vault の名前>-sync/` に置かれます。以前の3つの保存先から移るときは、`repository` に新しい保存先を指定し、`collections` の `attachments` と `desks` を外してから、[初回の設定](packages/library-sync/README.md#初回の設定)を行います。以前の保存先は変更されません。
 
 `reading-desk` は library-sync と quaderno-sync の Home Manager モジュールを含みます。それぞれを単独で使う場合は `homeModules.library-sync` と `homeModules.quaderno-sync` を読み込みます。
 
