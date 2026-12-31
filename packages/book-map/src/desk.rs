@@ -7,7 +7,7 @@ use crate::{
     icons::{IconKind, draw_icon},
     ink::{PdfTarget, Stroke, compact},
     notebook::{Notebook, Shelf},
-    pages::{PAGE_H, PAGE_W, Pages},
+    pages::{PAGE_H, PAGE_W, Pages, on_canvas},
     pdf::Renderer,
     place::{Place, Source, copy_of, ext},
     stack::{Change, Sheet, Stack},
@@ -27,8 +27,6 @@ use std::{
 const WIDTH: f64 = 600.;
 const HEIGHT: f64 = 770.;
 const GAP: f64 = 28.;
-/// The height of a PDF page on the desk.
-const PAGE: f64 = WIDTH * PAGE_H / PAGE_W;
 /// Older versions scrolled through a PDF in one column with this step.
 const SCROLLED_PAGE: f64 = WIDTH * 840. / PAGE_W;
 /// How many sheets a stack shows behind its front page, and how far apart.
@@ -187,6 +185,24 @@ struct Doc {
     /// The handwriting on the PDF. It belongs to the PDF, so every desk shows it.
     notes: Result<Notebook, String>,
 }
+impl Doc {
+    /// The page of a sheet. None if the PDF does not have it any more.
+    fn page(&self, sheet: &Sheet) -> Option<usize> {
+        let PageRef { at, page, .. } = &sheet.page;
+        let here = *at == self.contents.layout && *page < self.contents.pages.len();
+        here.then_some(*page)
+    }
+}
+/// The bounds of a sheet in PDF units. A page that cannot be read is as large as a Letter page.
+fn bounds_in(doc: Option<&Doc>, sheet: &Sheet) -> [f32; 4] {
+    let bounds = doc.and_then(|d| Some(d.contents.bounds[d.page(sheet)?]));
+    bounds.unwrap_or([0., 0., PAGE_W as f32, PAGE_H as f32])
+}
+/// The size of a page on the desk. A Letter page is `WIDTH` wide.
+fn page_size(bounds: [f32; 4]) -> (f64, f64) {
+    let [x0, y0, x1, y1] = bounds.map(f64::from);
+    ((x1 - x0) * WIDTH / PAGE_W, (y1 - y0) * WIDTH / PAGE_W)
+}
 
 /// One step of the history. Cards have the number `Card::id`.
 enum Edit {
@@ -255,6 +271,8 @@ struct Drag {
     /// Where the pointer and the card were.
     at: (f64, f64),
     from: (f64, f64),
+    /// The size of the card.
+    size: (f64, f64),
     /// The stack that this page was taken off, as it was before.
     stack: Option<Card>,
     /// Whether the page was already beside that stack. Until then it still belongs there.
@@ -839,10 +857,35 @@ impl Desk {
         self.selected = None;
         self.touch();
     }
-    pub fn add(&mut self, path: PathBuf, at: Option<(f64, f64)>) {
+    /// Puts a file to the right of everything on the desk.
+    pub fn add(&mut self, path: PathBuf) {
+        let cards = 0..self.layout.cards.len();
+        let ends = cards.map(|i| self.extent(i).right() + GAP);
+        let x = ends.fold(0., f64::max);
+        if self.insert(path, |_| (x, 0.)).is_some() {
+            self.fit()
+        }
+    }
+    /// Puts files side by side, the first one under the pointer.
+    pub fn add_at(&mut self, paths: impl Iterator<Item = PathBuf>, x: f64, y: f64) {
+        let (x, y) = self.view().world(x, y);
+        let mut left = None;
+        for path in paths {
+            let corner = |width| (left.unwrap_or(x - width / 2.), y);
+            if let Some(i) = self.insert(path, corner) {
+                left = Some(self.extent(i).right() + GAP);
+            }
+        }
+    }
+    /// Puts a file on the desk, or shows it if it is there already. `corner` gets the width of
+    /// the new card and returns its place. Returns the new card.
+    fn insert(&mut self, path: PathBuf, corner: impl Fn(f64) -> (f64, f64)) -> Option<usize> {
         let source = match Source::new(&self.place, &path) {
             Ok(s) => s,
-            Err(e) => return self.say(&e),
+            Err(e) => {
+                self.say(&e);
+                return None;
+            }
         };
         self.say("");
         // A Library file can be on the desk with either base.
@@ -852,19 +895,9 @@ impl Desk {
             file.is_some_and(|f| f.source.resolve(&self.place) == path)
         };
         if let Some(i) = (0..self.layout.cards.len()).find(same) {
-            return self.show(i);
+            self.show(i);
+            return None;
         }
-        let (x, y) = match at {
-            Some((x, y)) => {
-                let (x, y) = self.view().world(x, y);
-                (x - WIDTH / 2., y)
-            }
-            None => {
-                let cards = 0..self.layout.cards.len();
-                let ends = cards.map(|i| self.extent(i).right() + GAP);
-                (ends.fold(0., f64::max), 0.)
-            }
-        };
         let id = self.number();
         let item = Item::File(File {
             source,
@@ -874,7 +907,12 @@ impl Desk {
             stamp: None,
             kind: Kind::default(),
         });
-        self.layout.cards.push(Card { id, item, x, y });
+        self.layout.cards.push(Card {
+            id,
+            item,
+            x: 0.,
+            y: 0.,
+        });
         self.read_files();
         let Some(i) = self.index(id) else {
             // Every page of the PDF is on the desk already.
@@ -883,24 +921,18 @@ impl Desk {
             if let Some((i, _)) = self.stacks().max_by_key(count) {
                 self.show(i);
             }
-            return;
+            return None;
         };
+        self.place(id, corner(self.rect(i).w));
         let new = vec![self.layout.cards[i].clone()];
         self.record(Edit::Swap { gone: vec![], new });
-        if at.is_none() {
-            self.fit()
-        }
+        Some(i)
     }
     /// Brings a card to the middle of the window.
     fn show(&mut self, i: usize) {
         let r = self.rect(i);
         (self.layout.cx, self.layout.cy) = (r.x + r.w / 2., r.y + r.h / 2.);
         self.touch();
-    }
-    /// How wide a newly added card is, with the space after it.
-    pub fn last_width(&self) -> f64 {
-        let last = self.layout.cards.len().checked_sub(1);
-        last.map_or(0., |i| (self.extent(i).w + GAP) * self.layout.zoom)
     }
     /// The PDF at a source, if it can be read.
     fn pdf(&self, source: &Source) -> Option<(&PathBuf, &Doc)> {
@@ -909,8 +941,10 @@ impl Desk {
     }
     /// The page of a sheet. None if the PDF cannot be read or does not have the page any more.
     fn page_of(&self, sheet: &Sheet) -> Option<usize> {
-        let (_, doc) = self.pdf(&sheet.source)?;
-        (sheet.page.at == doc.contents.layout).then_some(sheet.page.page)
+        self.pdf(&sheet.source)?.1.page(sheet)
+    }
+    fn bounds_of(&self, sheet: &Sheet) -> [f32; 4] {
+        bounds_in(self.pdf(&sheet.source).map(|(_, doc)| doc), sheet)
     }
     /// The PDF of the front page of a stack.
     fn doc(&self, i: usize) -> Option<(&PathBuf, &Doc)> {
@@ -1020,7 +1054,7 @@ impl Desk {
     fn rect(&self, i: usize) -> Rect {
         let c = &self.layout.cards[i];
         let (w, h) = match &c.item {
-            Item::Stack(_) => (WIDTH, PAGE),
+            Item::Stack(stack) => page_size(self.bounds_of(stack.front())),
             Item::File(file) => match &file.kind {
                 Kind::Image(image) => image_size(image.width(), image.height()),
                 _ => (WIDTH, self.layout.height),
@@ -1045,9 +1079,24 @@ impl Desk {
         let seen = |(_, depth): &(usize, f64)| -1. < *depth && *depth < n as f64 + 1.;
         sheets.filter(seen).collect()
     }
+    /// The largest width and height in a stack.
+    fn largest(&self, stack: &Stack) -> (f64, f64) {
+        let sheets = stack.sheets();
+        let sizes = sheets
+            .chunk_by(|a, b| Rc::ptr_eq(&a.source, &b.source))
+            .flat_map(|run| {
+                // Every frame asks this for all sheets, so a source is looked up once per run.
+                let doc = self.pdf(&run[0].source).map(|(_, doc)| doc);
+                run.iter()
+                    .map(move |sheet| page_size(bounds_in(doc, sheet)))
+            });
+        sizes.fold((0., 0.), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+    }
+    /// The card with every sheet of its stack.
     fn extent(&self, i: usize) -> Rect {
         let (r, n) = (self.rect(i), self.sheets(i) as f64);
-        Rect::new(r.x, r.y, r.w + n * SHEET.0, r.h + n * SHEET.1)
+        let (w, h) = self.stack(i).map_or((r.w, r.h), |s| self.largest(s));
+        Rect::new(r.x, r.y, w + n * SHEET.0, h + n * SHEET.1)
     }
     fn scroll_limit(&self, i: usize) -> f64 {
         match self.file(i).map(|f| &f.kind) {
@@ -1078,7 +1127,7 @@ impl Desk {
         let Some(i) = card else { return v };
         let r = v.screen(self.rect(i));
         match self.stack(i) {
-            Some(_) => page_frame(r),
+            Some(stack) => page_frame(r, self.bounds_of(stack.front())),
             None => View {
                 x: r.x,
                 y: r.y - self.scrolled(i) * v.z,
@@ -1118,12 +1167,14 @@ impl Desk {
         let buttons = actions.into_iter().map(place).collect();
         (area, buttons)
     }
-    /// The two ends of the slider of a stack on the screen.
+    /// The two ends of the slider of a stack on the screen. It lies below the tallest page, so it
+    /// stays under the pointer while the stack turns.
     fn slider(&self, i: usize) -> Option<[(f64, f64); 2]> {
         let n = self.sheets(i) as f64;
-        let (r, v) = (self.rect(i), self.view());
+        let (c, v) = (&self.layout.cards[i], self.view());
+        let bottom = c.y + self.largest(self.stack(i)?).1;
         let end = |k: f64| {
-            let (x, y) = (r.x + k * SHEET.0 - 8., r.bottom() + k * SHEET.1 + 24.);
+            let (x, y) = (c.x + k * SHEET.0 - 8., bottom + k * SHEET.1 + 24.);
             (v.x + x * v.z, v.y + y * v.z)
         };
         (n > 0.).then(|| [end(0.), end(n)])
@@ -1367,10 +1418,11 @@ impl Desk {
     }
     /// Starts to move the last card. `stack` is what it was taken off.
     fn drag_from(&self, at: (f64, f64), stack: Option<Card>) -> Grab {
-        let card = self.layout.cards.last().unwrap();
+        let r = self.rect(self.layout.cards.len() - 1);
         Grab::Drag(Drag {
             at,
-            from: (card.x, card.y),
+            from: (r.x, r.y),
+            size: (r.w, r.h),
             stack,
             away: false,
             rest: (at, Instant::now()),
@@ -1403,9 +1455,11 @@ impl Desk {
         let last = self.layout.cards.len() - 1;
         self.stack(last)?;
         let r = self.rect(last);
-        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        // A large page can hardly get its middle onto a small one, so the other way counts, too.
+        let on = |a: Rect, b: Rect| b.contains(a.x + a.w / 2., a.y + a.h / 2.);
+        let near = |other: Rect| on(r, other) || on(other, r);
         let mut stacks = (0..last).rev().filter(|&i| self.stack(i).is_some());
-        let i = stacks.find(|&i| self.rect(i).contains(x, y))?;
+        let i = stacks.find(|&i| near(self.rect(i)))?;
         let id = self.layout.cards[i].id;
         let own = drag.stack.as_ref().is_some_and(|s| s.id == id);
         (drag.away || !own).then_some(id)
@@ -1444,10 +1498,7 @@ impl Desk {
         }
         let target = if tool == Tool::Pdf {
             let (x, y) = self.frame(card).world(at.0, at.1);
-            let target = doc.and_then(|(d, page)| {
-                let bounds = *d.pages.pdf.bounds.get(&page)?;
-                Some(PdfTarget::new(bounds))
-            });
+            let target = doc.map(|(d, page)| PdfTarget::new(d.contents.bounds[page as usize]));
             match target.filter(|t| t.contains(x, y)) {
                 Some(target) => Some(target),
                 None => return Grab::None,
@@ -1505,7 +1556,7 @@ impl Desk {
                 card.y = drag.from.1 + (y - drag.at.1) / z;
                 if let Some(stack) = &drag.stack {
                     let (dx, dy) = (card.x - stack.x, card.y - stack.y);
-                    drag.away |= dx.abs() > WIDTH / 2. || dy.abs() > PAGE / 2.;
+                    drag.away |= dx.abs() > drag.size.0 / 2. || dy.abs() > drag.size.1 / 2.;
                 }
                 if (x - drag.rest.0.0).hypot(y - drag.rest.0.1) >= CLICK {
                     drag.rest = ((x, y), Instant::now());
@@ -1790,11 +1841,8 @@ impl Desk {
                 }
             }
             Command::Rescue(path, from, page) => {
-                let bounds = self
-                    .docs
-                    .get(&path)
-                    .and_then(|d| d.pages.pdf.bounds.get(&page));
-                let bounds = bounds.copied();
+                let doc = self.docs.get(&path);
+                let bounds = doc.and_then(|d| d.contents.bounds.get(page as usize).copied());
                 if let (Some(bounds), Some(notes)) = (bounds, self.notes(&path)) {
                     notes.rescue(&from, page, bounds);
                     self.record(Edit::Pdf(path));
@@ -1954,7 +2002,8 @@ impl Desk {
     }
     /// Draws the pages of a stack, either the ones behind its front or the front.
     fn draw_sheets(&mut self, snap: &gtk::Snapshot, i: usize, behind: bool, scale: i32) {
-        let (r, v, n) = (self.rect(i), self.view(), self.sheets(i) as f64);
+        let (c, v, n) = (&self.layout.cards[i], self.view(), self.sheets(i) as f64);
+        let (left, top) = (c.x, c.y);
         let window = Rect::new(0., 0., self.size.0, self.size.1);
         for (place, depth) in self.layers(i) {
             if (depth >= 1.) != behind {
@@ -1962,12 +2011,13 @@ impl Desk {
             }
             // The sheet that leaves in front goes further, or the next one would hide its way.
             let step = if depth < 0. { 4. * depth } else { depth };
-            let (x, y) = (r.x + step * SHEET.0, r.y + step * SHEET.1);
-            let area = v.screen(Rect::new(x, y, r.w, r.h));
+            let (x, y) = (left + step * SHEET.0, top + step * SHEET.1);
+            let sheet = self.stack(i).unwrap().sheets()[place].clone();
+            let (w, h) = page_size(self.bounds_of(&sheet));
+            let area = v.screen(Rect::new(x, y, w, h));
             if area.grow(20.).overlap(window).is_none() {
                 continue;
             }
-            let sheet = self.stack(i).unwrap().sheets()[place].clone();
             let alpha = (1. + depth).min(n + 1. - depth).min(1.);
             snap.push_opacity(alpha);
             sheet_of_paper(snap, area);
@@ -2010,7 +2060,7 @@ impl Desk {
         text(snap, label, x, y + (28. - h) / 2., &TEXT);
     }
     /// `depth` counts the sheets in front of the page. A page that will soon be in front is
-    /// ready before it gets there. Of the others, only the edges are in sight.
+    /// ready before it gets there. Of the others, usually only the edges are in sight.
     fn draw_page(
         &mut self,
         snap: &gtk::Snapshot,
@@ -2024,15 +2074,15 @@ impl Desk {
         let Some(doc) = self.docs.get_mut(path) else {
             return;
         };
-        if area.overlap(window).is_some() {
-            doc.pages.draw(snap, page, area, self.size, depth, scale);
-        }
+        let frame = page_frame(area, doc.contents.bounds[page as usize]);
+        doc.pages
+            .draw(snap, page, frame, area, self.size, depth, scale);
         if depth > 1 {
             return;
         }
         if let Ok(notes) = &doc.notes {
             let ink = notes.strokes().filter(|(p, _)| *p == page);
-            draw_ink(snap, ink.map(|(_, s)| s), page_frame(area), window);
+            draw_ink(snap, ink.map(|(_, s)| s), frame, window);
         }
         if doc.pages.failed(page) {
             let error = self.label("このページを表示できません", 13., area.w - 24.);
@@ -2139,10 +2189,7 @@ impl Desk {
         if let Some((i, id)) = &self.selected {
             if let Some((_, doc)) = self.doc(*i) {
                 if let Some(r) = doc.pages.annotation(id) {
-                    let area = self.view().screen(self.rect(*i));
-                    let z = area.w / PAGE_W;
-                    let r = Rect::new(area.x + r.x * z, area.y + r.y * z, r.w * z, r.h * z);
-                    let r = r.grow(3.);
+                    let r = self.frame(Some(*i)).screen(r).grow(3.);
                     c.rectangle(r.x, r.y, r.w, r.h);
                     c.set_source_rgba(0.16, 0.52, 0.95, 0.14);
                     let _ = c.fill_preserve();
@@ -2165,12 +2212,14 @@ pub fn title(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     name.into_owned()
 }
-/// Maps the coordinates of a PDF page to the screen.
-fn page_frame(area: Rect) -> View {
+/// Maps the canvas of a PDF page to the screen, so that the page itself covers `area`.
+fn page_frame(area: Rect, bounds: [f32; 4]) -> View {
+    let (page, _) = on_canvas(bounds);
+    let z = area.w / page.w;
     View {
-        x: area.x,
-        y: area.y,
-        z: area.w / PAGE_W,
+        x: area.x - page.x * z,
+        y: area.y - page.y * z,
+        z,
     }
 }
 /// How far the nearest point of the line from `a` to `b` is along it, from 0 to 1.
@@ -2221,10 +2270,14 @@ mod tests {
     }
     /// A PDF with its name and a line on each page. A page without a name is blank.
     pub fn book(names: &[impl AsRef<str>]) -> Vec<u8> {
-        book_with(names, "")
+        book_with(names, "", (612, 792))
     }
-    /// `catalog` goes into the root object of the file.
-    pub fn book_with(names: &[impl AsRef<str>], catalog: &str) -> Vec<u8> {
+    /// `catalog` goes into the root object of the file. Every page has this size.
+    pub fn book_with(
+        names: &[impl AsRef<str>],
+        catalog: &str,
+        (width, height): (i32, i32),
+    ) -> Vec<u8> {
         let pages = names.len();
         let kids: String = (0..pages).map(|i| format!("{} 0 R ", i + 3)).collect();
         let mut objects = vec![
@@ -2233,7 +2286,7 @@ mod tests {
         ];
         objects.extend((0..pages).map(|i| {
             let (content, font) = (pages + 3 + i, 2 * pages + 3);
-            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F {font} 0 R>>>>/Contents {content} 0 R>>")
+            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]/Resources<</Font<</F {font} 0 R>>>>/Contents {content} 0 R>>")
         }));
         objects.extend(names.iter().map(|name| {
             let place = name
@@ -2289,12 +2342,18 @@ mod tests {
         pub fn with(&self, files: &[&str]) -> Desk {
             let mut d = self.open("Desks/机");
             for file in files {
-                d.add(self.root.join(file), None);
+                d.add(self.root.join(file));
             }
             d.set_view(d.fit_view());
             d.anim = None;
             assert_eq!(d.message, "");
             d
+        }
+        /// Writes a PDF of two pages with this size into the Library.
+        fn sized(&self, name: &str, size: (i32, i32)) -> PathBuf {
+            let path = self.root.join("Library").join(name);
+            fs::write(&path, book_with(&[name, "last"], "", size)).unwrap();
+            path
         }
         pub fn saved(&self) -> serde_json::Value {
             let file = self.root.join("Desks/机/.bookmap.json");
@@ -2382,7 +2441,7 @@ mod tests {
             self.wait();
             self.release(to.0, to.1);
         }
-        /// Waits until the renderer has read a page, as the first frame does.
+        /// Waits until the renderer has read the annotations of a page, as the first frame does.
         pub fn read_page(&mut self, card: usize) {
             let path = self.doc(card).unwrap().0.clone();
             let page = self.page(card).unwrap();
@@ -2403,7 +2462,7 @@ mod tests {
                 .unwrap();
             for _ in 0..500 {
                 doc.pages.poll();
-                if doc.pages.pdf.bounds.contains_key(&page) {
+                if doc.pages.pdf.annotations.contains_key(&page) {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2558,6 +2617,92 @@ mod tests {
         assert_eq!(d.stacks_now(), "a0 a1 b0 b1* a2 a3");
     }
     #[test]
+    fn a_page_is_as_large_as_its_pdf_says() {
+        let v = Vault::new();
+        // 612 units of a PDF are 600 on the desk.
+        let pdfs = [
+            ("letter.pdf", (612, 792), (600., 776.47)),
+            ("landscape.pdf", (1224, 306), (1200., 300.)),
+            ("small.pdf", (153, 306), (150., 300.)),
+        ];
+        let mut d = v.with(&[]);
+        for (name, size, _) in pdfs {
+            d.add(v.sized(name, size));
+            d.arrive();
+        }
+        for (i, (name, _, (w, h))) in pdfs.into_iter().enumerate() {
+            let card = &d.layout.cards[i];
+            for (outside, hit) in [(-2., Hit::Body(i)), (2., Hit::Desk)] {
+                for (x, y) in [(w + outside, h - 2.), (w - 2., h + outside)] {
+                    let corner = d.view().screen(Rect::new(card.x + x, card.y + y, 0., 0.));
+                    assert_eq!(d.hit(corner.x, corner.y), hit, "{name}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_line_near_the_edge_keeps_its_place_in_the_exported_file() {
+        for (w, h) in [(842., 595.), (200., 400.)] {
+            let v = Vault::new();
+            let pdf = v.sized("a.pdf", (w as i32, h as i32));
+            let mut d = v.with(&["Library/a.pdf"]);
+            // A point of the page, in PDF units from its upper left corner.
+            let (card, view) = (d.rect(0), d.view());
+            let at = |x: f64, y: f64| {
+                let (x, y) = (card.x + x * 600. / 612., card.y + y * 600. / 612.);
+                (view.x + x * view.z, view.y + y * view.z)
+            };
+            for outside in [at(w + 3., 50.), at(50., h + 3.)] {
+                d.stroke(Tool::Pdf, &[outside, at(50., 50.)]);
+            }
+            assert!(d.export(0).unwrap().1.is_empty());
+            d.stroke(Tool::Pdf, &[at(w - 4., 100.), at(w - 4., 300.)]);
+            let copy = v.root.join("Library/copy.pdf");
+            crate::pdf::export(&pdf, &copy, &d.export(0).unwrap().1, None).unwrap();
+
+            let file = fs::read(&copy).unwrap();
+            let file = String::from_utf8_lossy(&file);
+            let ink = file.split_once("/InkList[[").unwrap().1;
+            let ink = ink.split_once(']').unwrap().0.split_whitespace();
+            let ink: Vec<f64> = ink.map(|n| n.parse().unwrap()).collect();
+            // A PDF counts from its lower left corner.
+            let expected = [w - 4., h - 100., w - 4., h - 300.];
+            let near = ink.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.05);
+            assert!(ink.len() == 4 && near, "{ink:?} {expected:?}");
+        }
+    }
+    #[test]
+    fn pages_of_two_sizes_lie_in_one_stack() {
+        let v = Vault::new();
+        v.sized("s.pdf", (153, 204));
+        v.sized("l.pdf", (1224, 1530));
+        let mut d = v.with(&["Library/s.pdf", "Library/l.pdf"]);
+        d.join(1, 0);
+        assert_eq!(d.stacks_now(), "l0* l1 s0 s1");
+        // The pointer stays where it is.
+        let [(x, y), _] = d.slider(0).unwrap();
+        for now in ["l0 l1* s0 s1", "l0 l1 s0* s1", "l0 l1 s0 s1*"] {
+            d.wheel(x, y, 1., false);
+            assert_eq!(d.stacks_now(), now);
+        }
+        assert!(d.bounds().unwrap().w > 1200., "the large pages are behind");
+        // It moves by more than half of itself, but by less than half of a large page.
+        d.take_page(0, 0.6, 0.);
+        assert_eq!(d.stacks_now(), "l0* l1 s0 | s1*");
+    }
+    #[test]
+    fn files_that_are_dropped_together_lie_side_by_side() {
+        let v = Vault::new();
+        let files = [("a.pdf", (153, 306)), ("b.pdf", (1224, 306))];
+        let files = files.map(|(name, size)| v.sized(name, size));
+        let mut d = v.with(&[]);
+        let (x, y) = d.view().world(400., 300.);
+        d.add_at(files.into_iter(), 400., 300.);
+        let (a, b) = (d.extent(0), d.rect(1));
+        assert!((a.x + 75. - x).abs() < 0.01 && (a.y - y).abs() < 0.01);
+        assert!(a.right() < b.x && a.y == b.y);
+    }
+    #[test]
     fn leaving_a_stack_calls_the_union_off() {
         let (_v, mut d) = short();
         let (from, to) = (d.grip(1), d.grip(0));
@@ -2648,14 +2793,14 @@ mod tests {
         let (v, mut d) = short();
         d.take_page(0, 0., 1.5);
         let steps = d.undo.len();
-        d.add(v.root.join("Library/a.pdf"), None);
+        d.add(v.root.join("Library/a.pdf"));
         assert_eq!(d.stacks_now(), "a1* a2 a3 | b0* b1 | a0*");
         assert_eq!(d.undo.len(), steps, "nothing is missing");
         d.anim = None;
         d.click(0, Action::Close);
         assert_eq!(d.stacks_now(), "b0* b1 | a0*");
         assert_eq!(d.neighbour(1, 1), None);
-        d.add(v.root.join("Library/a.pdf"), None);
+        d.add(v.root.join("Library/a.pdf"));
         assert_eq!(d.stacks_now(), "b0* b1 | a0* | a1* a2 a3");
     }
     #[test]
@@ -2794,7 +2939,6 @@ mod tests {
         let v = Vault::new();
         let mut d = v.with(&["Library/本.pdf"]);
         d.open_page(0, 4);
-        d.read_page(0);
         let note = [d.at(0, 0.1, 0.8), d.at(0, 0.3, 0.8)];
         d.stroke(Tool::Note, &note);
         assert!(!d.strip(0).1.iter().any(|(a, _)| *a == Action::Export));

@@ -1,11 +1,8 @@
-use crate::{
-    pages::{PAGE_H, PAGE_W},
-    view::Rect,
-};
+use crate::{pages::on_canvas, view::Rect};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
-/// A line. On a PDF its coordinates start at the corner of the page, which is `PAGE_W` wide.
+/// A line. On a PDF its coordinates count on the canvas of `PAGE_W` and `PAGE_H`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Saved", into = "Saved")]
 pub struct Stroke {
@@ -31,16 +28,12 @@ impl PdfTarget {
             bounds,
         }
     }
-    /// Where the page is in the coordinates of the stroke, and how large.
-    pub fn frame(&self) -> (f64, f64, f64) {
-        let [x0, y0, x1, y1] = self.bounds.map(f64::from);
-        let scale = (PAGE_W / (x1 - x0)).min(PAGE_H / (y1 - y0));
-        let left = (PAGE_W - (x1 - x0) * scale) / 2.;
-        (left, (PAGE_H - (y1 - y0) * scale) / 2., scale)
+    /// Where the page is in the coordinates of the stroke, and its scale there.
+    pub fn frame(&self) -> (Rect, f64) {
+        on_canvas(self.bounds)
     }
     pub fn contains(&self, x: f64, y: f64) -> bool {
-        let (left, top, _) = self.frame();
-        (left..=PAGE_W - left).contains(&x) && (top..=PAGE_H - top).contains(&y)
+        self.frame().0.contains(x, y)
     }
 }
 impl Stroke {
@@ -84,7 +77,7 @@ impl Stroke {
         let Some(&(mut x0, mut y0, _)) = self.points.first() else {
             return;
         };
-        let scale = self.pdf.as_ref().map(|t| t.frame().2);
+        let scale = self.pdf.as_ref().map(|t| t.frame().1);
         for &(x, y, p) in &self.points {
             let width = scale.map_or(0.6 + 3.4 * p, |s| 2. * s);
             c.set_line_width(width.max(1. / z));

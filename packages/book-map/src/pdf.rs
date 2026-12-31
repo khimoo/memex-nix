@@ -13,12 +13,17 @@ unsafe extern "C" {
     fn book_load(
         book: *mut c_void,
         page: i32,
-        bounds: *mut f32,
         state: *mut c_void,
         visit: unsafe extern "C" fn(*mut c_void, *const c_char, i32, f32, f32, f32, f32) -> i32,
         point: unsafe extern "C" fn(*mut c_void, i32, f32, f32),
     ) -> i32;
-    fn book_fingerprint(book: *mut c_void, page: i32, hash: *mut u8, blank: *mut i32) -> i32;
+    fn book_fingerprint(
+        book: *mut c_void,
+        page: i32,
+        hash: *mut u8,
+        blank: *mut i32,
+        bounds: *mut f32,
+    ) -> i32;
     fn book_inks(
         book: *mut c_void,
         page: i32,
@@ -57,12 +62,20 @@ impl Book {
         }
         Ok(Self { ptr, pages })
     }
-    /// What a page looks like without its annotations, and whether it is blank.
-    pub fn fingerprint(&self, page: i32) -> Result<([u8; 32], bool), String> {
-        let (mut hash, mut blank) = ([0; 32], 0);
-        match unsafe { book_fingerprint(self.ptr, page, hash.as_mut_ptr(), &mut blank) } {
+    /// What a page looks like without its annotations, whether it is blank, and its bounds.
+    pub fn fingerprint(&self, page: i32) -> Result<([u8; 32], bool, [f32; 4]), String> {
+        let (mut hash, mut blank, mut bounds) = ([0; 32], 0, [0.; 4]);
+        match unsafe {
+            book_fingerprint(
+                self.ptr,
+                page,
+                hash.as_mut_ptr(),
+                &mut blank,
+                bounds.as_mut_ptr(),
+            )
+        } {
             0 => Err(format!("{}ページ目を読み取れませんでした。", page + 1)),
-            _ => Ok((hash, blank != 0)),
+            _ => Ok((hash, blank != 0, bounds)),
         }
     }
     /// The handwriting that the PDF itself has on a page.
@@ -114,10 +127,9 @@ pub struct Batch {
 pub struct Rendered {
     pub tile: Tile,
     pub data: Vec<u8>,
-    pub annotations: Option<([f32; 4], Vec<Annotation>)>,
+    pub annotations: Option<Vec<Annotation>>,
 }
 pub struct Renderer {
-    pub bounds: HashMap<i32, [f32; 4]>,
     pub annotations: HashMap<i32, Vec<Annotation>>,
     pub hidden: Arc<HashSet<Id>>,
     pub pages: i32,
@@ -155,7 +167,6 @@ impl Renderer {
                 let mut annotations = None;
                 if loaded != Some(key) {
                     loaded = None;
-                    let mut bounds = [0.; 4];
                     let mut index = annotations::Index {
                         page: tile.page,
                         hidden: &queue.hidden,
@@ -166,7 +177,6 @@ impl Renderer {
                         book_load(
                             book.ptr,
                             tile.page,
-                            bounds.as_mut_ptr(),
                             (&mut index as *mut annotations::Index).cast(),
                             annotations::visit,
                             annotations::point,
@@ -186,7 +196,7 @@ impl Renderer {
                         continue;
                     }
                     loaded = Some(key);
-                    annotations = Some((bounds, index.items));
+                    annotations = Some(index.items);
                 }
                 let (w, h) = tile.size();
                 let (w, h) = (w.min(512), h.min(512));
@@ -219,7 +229,6 @@ impl Renderer {
         });
         let pages = rx.recv().map_err(|_| "PDFを開けませんでした".to_string())?;
         Ok(Self {
-            bounds: HashMap::new(),
             annotations: HashMap::new(),
             hidden: Arc::default(),
             pages,
@@ -260,13 +269,13 @@ pub fn export(
         let Some(t) = &stroke.pdf else { continue };
         let nm = CString::new(t.id.as_str()).map_err(|e| e.to_string())?;
         let [x0, y0, _, _] = t.bounds;
-        let (left, top, scale) = t.frame();
+        let (area, scale) = t.frame();
         let mut points: Vec<_> = stroke
             .points
             .iter()
             .map(|&(x, y, _)| Point {
-                x: x0 + ((x - left) / scale) as f32,
-                y: y0 + ((y - top) / scale) as f32,
+                x: x0 + ((x - area.x) / scale) as f32,
+                y: y0 + ((y - area.y) / scale) as f32,
             })
             .collect();
         if points.len() == 1 {

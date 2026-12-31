@@ -46,7 +46,7 @@ Book *book_open(const char *path, int *count) {
 typedef int (*visit_fn)(void *, const char *, int, float, float, float, float);
 typedef void (*point_fn)(void *, int, float, float);
 
-int book_load(Book *b, int index, float *bounds, void *state, visit_fn visit, point_fn point) {
+int book_load(Book *b, int index, void *state, visit_fn visit, point_fn point) {
     fz_context *ctx = b->ctx;
     fz_page *page = NULL;
     fz_device *dev = NULL;
@@ -58,10 +58,6 @@ int book_load(Book *b, int index, float *bounds, void *state, visit_fn visit, po
         b->list = b->overlay = NULL;
         page = fz_load_page(ctx, b->doc, index);
         b->bounds = fz_bound_page(ctx, page);
-        bounds[0] = b->bounds.x0;
-        bounds[1] = b->bounds.y0;
-        bounds[2] = b->bounds.x1;
-        bounds[3] = b->bounds.y1;
         b->list = fz_new_display_list_from_page_contents(ctx, page);
         b->overlay = fz_new_display_list(ctx, b->bounds);
         dev = fz_new_list_device(ctx, b->overlay);
@@ -390,7 +386,7 @@ static void print_clip_image_mask(fz_context *ctx, fz_device *dev, fz_image *ima
 }
 
 // Annotations do not count, so handwriting and highlights leave the page the same.
-int book_fingerprint(Book *b, int index, unsigned char *hash, int *blank) {
+int book_fingerprint(Book *b, int index, unsigned char *hash, int *blank, float *bounds) {
     fz_context *ctx = b->ctx;
     fz_page *page = NULL;
     Fingerprint *f = NULL;
@@ -399,6 +395,10 @@ int book_fingerprint(Book *b, int index, unsigned char *hash, int *blank) {
     fz_try(ctx) {
         page = fz_load_page(ctx, b->doc, index);
         fz_rect r = fz_bound_page(ctx, page);
+        bounds[0] = r.x0;
+        bounds[1] = r.y0;
+        bounds[2] = r.x1;
+        bounds[3] = r.y1;
         f = fz_new_derived_device(ctx, Fingerprint);
         f->super.fill_path = print_fill_path;
         f->super.stroke_path = print_stroke_path;

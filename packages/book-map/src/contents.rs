@@ -18,6 +18,8 @@ pub struct Contents {
     pub pages: Pages,
     /// The name of `pages`. Files with the same pages have the same name.
     pub layout: String,
+    /// The bounds of each page in PDF units.
+    pub bounds: Vec<[f32; 4]>,
     /// The handwriting in the file itself, by page. A line that is on two pages is left out.
     lines: Vec<Vec<String>>,
     /// The document ID that quaderno-sync gave to the file.
@@ -47,9 +49,11 @@ impl Contents {
     pub fn read(path: &Path) -> Result<Self, String> {
         let book = Book::open(path)?;
         let mut pages = vec![];
+        let mut bounds = vec![];
         let mut lines = vec![];
         for page in 0..book.pages {
-            let (bytes, blank) = book.fingerprint(page)?;
+            let (bytes, blank, size) = book.fingerprint(page)?;
+            bounds.push(size);
             // 64 bits are enough to tell the pages of one PDF apart.
             let hex: String = bytes[..8].iter().map(|b| format!("{b:02x}")).collect();
             pages.push(if blank { BLANK.to_string() + &hex } else { hex });
@@ -64,9 +68,14 @@ impl Contents {
             let state: serde_json::Value = serde_json::from_str(&state).ok()?;
             Some(state[0][1].as_str()?.to_string())
         });
-        Ok(Self::new(pages, lines, document))
+        Ok(Self::new(pages, bounds, lines, document))
     }
-    fn new(pages: Pages, mut lines: Vec<Vec<String>>, document: Option<String>) -> Self {
+    fn new(
+        pages: Pages,
+        bounds: Vec<[f32; 4]>,
+        mut lines: Vec<Vec<String>>,
+        document: Option<String>,
+    ) -> Self {
         let mut count = HashMap::<String, usize>::new();
         for line in lines.iter().flatten() {
             *count.entry(line.clone()).or_default() += 1;
@@ -77,6 +86,7 @@ impl Contents {
         Self {
             layout: name(&pages),
             pages,
+            bounds,
             lines,
             document,
         }
@@ -197,7 +207,8 @@ mod tests {
         for (page, line) in lines {
             on[*page].push(line.to_string());
         }
-        Contents::new(pages, on, None)
+        let bounds = vec![[0., 0., 612., 792.]; pages.len()];
+        Contents::new(pages, bounds, on, None)
     }
     #[test]
     fn a_page_is_found_only_where_it_must_be() {

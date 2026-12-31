@@ -121,7 +121,6 @@ impl Desk {
         notes.lost().values().sum()
     }
     fn choose(&mut self, card: usize, label: &str) {
-        self.read_page(card);
         let (x, y) = self.at(card, 0.7, 0.7);
         let commands = self.commands(x, y);
         let labels: Vec<_> = commands.iter().map(|(l, _)| l.clone()).collect();
@@ -572,7 +571,7 @@ fn the_document_id_tells_equal_pdfs_apart() {
     // quaderno-sync gives a copy that was made on the device its own ID.
     let with = |id: &str| {
         let state = format!("/QuadernoInkState([[1,\"{id}\",[],[]],\"x\"])");
-        super::tests::book_with(&["", "", ""], &state)
+        super::tests::book_with(&["", "", ""], &state, (612, 792))
     };
     let v = Vault::new();
     fs::write(v.root.join(BOOK), with("one")).unwrap();

@@ -314,7 +314,7 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
             chooser.open_multiple(Some(&win), None::<&gio::Cancellable>, move |r| {
                 let files = r.iter().flat_map(|l| l.iter::<gio::File>().flatten());
                 for path in files.filter_map(|f| f.path()) {
-                    desk.borrow_mut().add(path, None)
+                    desk.borrow_mut().add(path)
                 }
             });
         }
@@ -582,15 +582,13 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
     dropped.connect_drop(glib::clone!(
         #[strong]
         desk,
-        move |_, value, mut x, y| {
+        move |_, value, x, y| {
             let Ok(list) = value.get::<gdk::FileList>() else {
                 return false;
             };
-            let mut d = desk.borrow_mut();
-            for path in list.files().iter().filter_map(|f| f.path()) {
-                d.add(path, Some((x, y)));
-                x += d.last_width();
-            }
+            let paths = list.files();
+            let paths = paths.iter().filter_map(|f| f.path());
+            desk.borrow_mut().add_at(paths, x, y);
             true
         }
     ));
@@ -684,7 +682,7 @@ fn show(app: &gtk::Application, opened: Opened, files: Vec<PathBuf>) {
             d.resize(pic.width() as f64, pic.height() as f64);
             if d.size().0 > 1. {
                 for path in files.take() {
-                    d.add(path, None);
+                    d.add(path);
                 }
             }
             let writing = d.writing();

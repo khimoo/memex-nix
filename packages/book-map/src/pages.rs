@@ -1,7 +1,7 @@
 use crate::{
     annotations::Id,
     pdf::{Batch, Rendered, Renderer, Tile},
-    view::Rect,
+    view::{Rect, View},
 };
 use gtk::{gdk, glib, prelude::*};
 use std::{
@@ -9,8 +9,20 @@ use std::{
     sync::Arc,
 };
 
+/// The canvas that lines, annotations and tiles count on. A page of any size is fitted into its
+/// middle, because saved handwriting and the saved IDs of hidden annotations contain these
+/// coordinates. The desk shows only the part of the canvas that the page covers.
 pub const PAGE_W: f64 = 612.0;
 pub const PAGE_H: f64 = 792.0;
+
+/// Where a page with these bounds lies on the canvas, and its scale there.
+pub fn on_canvas(bounds: [f32; 4]) -> (Rect, f64) {
+    let [x0, y0, x1, y1] = bounds.map(f64::from);
+    let scale = (PAGE_W / (x1 - x0)).min(PAGE_H / (y1 - y0));
+    let (w, h) = ((x1 - x0) * scale, (y1 - y0) * scale);
+    let page = Rect::new((PAGE_W - w) / 2., (PAGE_H - h) / 2., w, h);
+    (page, scale)
+}
 
 /// Draws the pages of one PDF. Every card of the PDF shares its tiles.
 pub struct Pages {
@@ -65,8 +77,7 @@ impl Pages {
             if k.revision != self.revisions.get(&k.page).copied().unwrap_or(0) {
                 continue;
             }
-            if let Some((bounds, items)) = annotations {
-                self.pdf.bounds.insert(k.page, bounds);
+            if let Some(items) = annotations {
                 self.pdf.annotations.insert(k.page, items);
             }
             changed = true;
@@ -97,21 +108,26 @@ impl Pages {
         self.queue.clear();
     }
 
-    /// Draws one page into `area` and notes which tiles are still missing. `depth` counts the
-    /// sheets in front of it. Below the first one, a rough page is enough.
+    /// Draws one page into `area` and notes which tiles are still missing. `frame` maps the
+    /// canvas to the screen. `depth` counts the sheets in front of the page. Below the first
+    /// one, a rough page is enough.
     pub fn draw(
         &mut self,
         snap: &gtk::Snapshot,
         page: i32,
+        frame: View,
         area: Rect,
         window: (f64, f64),
         depth: i32,
         scale: i32,
     ) {
-        let (x, y) = (area.x as f32, area.y as f32);
-        let (page_w, page_h) = (area.w as f32, area.h as f32);
+        let Some(seen) = area.overlap(Rect::new(0., 0., window.0, window.1)) else {
+            return;
+        };
+        let (left, top) = frame.world(seen.x, seen.y);
+        let (right, bottom) = frame.world(seen.right(), seen.bottom());
+        let (x, y, z) = (frame.x as f32, frame.y as f32, frame.z as f32);
         let (w, h) = (window.0 as f32, window.1 as f32);
-        let z = (area.w / PAGE_W) as f32;
         let level = match depth {
             0 | 1 => (z * scale as f32).log2().ceil().clamp(-3., 4.) as i32,
             _ => -3,
@@ -120,11 +136,12 @@ impl Pages {
         for l in -3..=level {
             let s = 2f32.powi(l);
             let step = 512. * z / s;
-            for i in ((-x / step).floor() as i32).max(0)..((w - x).min(page_w) / step).ceil() as i32
-            {
-                for j in
-                    ((-y / step).floor() as i32).max(0)..((h - y).min(page_h) / step).ceil() as i32
-                {
+            let tiles = |from: f64, to: f64| {
+                let n = s as f64 / 512.;
+                ((from * n).floor() as i32).max(0)..(to * n).ceil() as i32
+            };
+            for i in tiles(left, right) {
+                for j in tiles(top, bottom) {
                     let k = Tile {
                         revision: self.revisions.get(&page).copied().unwrap_or(0),
                         page,
